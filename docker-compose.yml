@@ -4,7 +4,7 @@ services:
     container_name: proactive-bot-lavalink
     restart: unless-stopped
     environment:
-      - _JAVA_OPTIONS=-Xmx350m -Xms128m -XX:+UseSerialGC
+      - _JAVA_OPTIONS=-Xmx512m
       - SERVER_PORT=2333
       - LAVALINK_SERVER_PASSWORD=${LAVALINK_PASSWORD:-youshallnotpass}
       - SPOTIFY_CLIENT_ID=${SPOTIFY_CLIENT_ID:-}
@@ -12,6 +12,8 @@ services:
     volumes:
       - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
       - lavalink-plugins:/opt/Lavalink/plugins
+    ports:
+      - "2333:2333"
     networks:
       - bot-net
 
@@ -25,15 +27,14 @@ services:
       - .env
     environment:
       - LAVALINK_URI=http://lavalink:2333
-      - SKILLS_CACHE_DIR=/app/.skills_cache
     volumes:
-      - yume-skills-cache:/app/.skills_cache
+      - yume-skills:/app/data/skills
     networks:
       - bot-net
 
 volumes:
   lavalink-plugins:
-  yume-skills-cache:
+  yume-skills:
 
 networks:
   bot-net:

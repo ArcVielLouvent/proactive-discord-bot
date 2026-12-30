@@ -5,9 +5,8 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 
 DEFAULT_SKILL_REPOS = (
-    "anthropics/skills:main:skills",
-    "obra/superpowers:main:skills",
-    "addyosmani/agent-skills:main:skills",
+    "anthropics/skills@main:skills",
+    "obra/superpowers@main:skills",
 )
 
 
@@ -49,8 +48,8 @@ def _parse_int_tuple(value: str | None) -> tuple[int, ...]:
 def _parse_str_tuple(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
     if value is None:
         return default
-    cleaned_items = tuple(part.strip() for part in value.split(",") if part.strip())
-    return cleaned_items if cleaned_items else default
+    cleaned = [part.strip() for part in value.split(",") if part.strip()]
+    return tuple(cleaned)
 
 
 @dataclass(frozen=True)
@@ -62,7 +61,8 @@ class Settings:
     llm_model: str = "gemini-helium"
     llm_reasoning_effort: str = ""
     skill_repos: tuple[str, ...] = DEFAULT_SKILL_REPOS
-    skills_cache_dir: str = ".skills_cache"
+    skills_cache_dir: str = "data/skills"
+    skills_local_dir: str = "skills"
     skills_cache_ttl_seconds: int = 86400
     github_token: str = ""
     tavily_api_key: str = ""
@@ -92,8 +92,9 @@ class Settings:
             llm_model=os.getenv("LLM_MODEL", "gemini-helium").strip(),
             llm_reasoning_effort=os.getenv("LLM_REASONING_EFFORT", "").strip().lower(),
             skill_repos=_parse_str_tuple(os.getenv("SKILL_REPOS"), DEFAULT_SKILL_REPOS),
-            skills_cache_dir=os.getenv("SKILLS_CACHE_DIR", ".skills_cache").strip() or ".skills_cache",
-            skills_cache_ttl_seconds=max(300, _parse_int(os.getenv("SKILLS_CACHE_TTL_SECONDS"), 86400)),
+            skills_cache_dir=os.getenv("SKILLS_CACHE_DIR", "data/skills").strip() or "data/skills",
+            skills_local_dir=os.getenv("SKILLS_LOCAL_DIR", "skills").strip() or "skills",
+            skills_cache_ttl_seconds=max(60, _parse_int(os.getenv("SKILLS_CACHE_TTL_SECONDS"), 86400)),
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
             tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
             brave_api_key=os.getenv("BRAVE_API_KEY", "").strip(),
