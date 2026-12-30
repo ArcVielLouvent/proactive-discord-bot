@@ -56,8 +56,18 @@ class ProactiveBot(commands.Bot):
         logger.info("Slash commands tersinkronisasi: %d perintah", len(synced))
 
     async def on_ready(self) -> None:
+        activity = discord.Activity(
+            type=discord.ActivityType.listening,
+            name="musik & jaga server | /ask",
+        )
+        await self.change_presence(status=discord.Status.online, activity=activity)
         if self.user:
-            logger.info("Bot aktif sebagai %s (ID: %s) di %d server", self.user, self.user.id, len(self.guilds))
+            logger.info(
+                "Yume aktif sebagai %s (ID: %s) di %d server",
+                self.user,
+                self.user.id,
+                len(self.guilds),
+            )
 
 
 def main() -> None:

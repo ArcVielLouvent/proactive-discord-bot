@@ -85,10 +85,10 @@ class MusicCog(commands.Cog):
         duration = format_duration(playable.length)
         if not player.playing:
             await player.play(playable)
-            return f"Memutar sekarang: **{playable.title}** — {playable.author} (`{duration}`)"
+            return f"Oke, aku putar sekarang: **{playable.title}** — {playable.author} (`{duration}`)"
 
         await player.queue.put_wait(playable)
-        return f"Ditambahkan ke antrean (#{len(player.queue)}): **{playable.title}** — {playable.author} (`{duration}`)"
+        return f"Masuk antrean (#{len(player.queue)}) ya: **{playable.title}** — {playable.author} (`{duration}`)"
 
     async def resolve_and_play(
         self,
@@ -102,13 +102,13 @@ class MusicCog(commands.Cog):
         ambiguous: bool = False,
     ) -> tuple[str, discord.ui.View | None]:
         if not requester.voice or not requester.voice.channel:
-            return "Masuk ke Voice Channel terlebih dahulu sebelum memutar musik.", None
+            return "Masuk ke Voice Channel dulu ya sebelum minta aku putar musik.", None
 
         voice_channel = requester.voice.channel
         if not await self.connect_lavalink():
             return (
-                "Server audio **Lavalink** belum berjalan atau tidak dapat dihubungi. "
-                "Jalankan `docker compose up -d` dan pastikan `LAVALINK_URI` benar."
+                "Server audio **Lavalink** belum menyala atau belum bisa aku hubungi. "
+                "Jalankan `docker compose up -d` dan pastikan `LAVALINK_URI` sudah benar ya."
             ), None
 
         direct_url = (raw_url or "").strip() or (extract_url(query) if is_direct_music_url(query) else None)
@@ -118,17 +118,17 @@ class MusicCog(commands.Cog):
             try:
                 tracks = await wavelink.Playable.search(direct_url, source=None)
             except Exception as exc:
-                return f"Gagal memuat link audio dari Lavalink: {exc}", None
+                return f"Maaf, aku gagal memuat link audio dari Lavalink: {exc}", None
 
             if not tracks:
-                return f"Tidak ada audio yang ditemukan dari link `{direct_url}`.", None
+                return f"Aku nggak nemu audio apa pun dari link `{direct_url}`.", None
 
             if isinstance(tracks, wavelink.Playlist):
                 player = await self._ensure_player(guild, voice_channel)
                 added = await player.queue.put_wait(tracks)
                 if not player.playing and not player.queue.is_empty:
                     await player.play(player.queue.get())
-                return f"Playlist **{tracks.name}** ({added} lagu) ditambahkan ke antrean.", None
+                return f"Sip! Playlist **{tracks.name}** ({added} lagu) sudah aku masukkan ke antrean.", None
 
             return await self._enqueue_playable(guild, voice_channel, tracks[0]), None
 
@@ -142,7 +142,7 @@ class MusicCog(commands.Cog):
         )
         search_queries = build_search_queries(intent)
         if not search_queries:
-            return "Judul lagu atau link tidak boleh kosong.", None
+            return "Kasih aku judul lagu atau link-nya dulu ya.", None
 
         found_playables: list[wavelink.Playable] = []
         for sq in search_queries:
@@ -159,7 +159,7 @@ class MusicCog(commands.Cog):
                 logger.debug("Pencarian `%s` gagal: %s", sq, exc)
 
         if not found_playables:
-            return f"Lagu untuk permintaan `{query}` tidak ditemukan di YouTube Music, Spotify, maupun YouTube.", None
+            return f"Maaf ya, aku nggak nemu lagu `{query}` di YouTube Music, Spotify, maupun YouTube.", None
 
         candidates = [
             MusicCandidate(
@@ -188,7 +188,7 @@ class MusicCog(commands.Cog):
                 on_select_coro=_on_pick,
             )
             return (
-                "Beberapa lagu cocok dengan permintaanmu. Pilih lagu yang tepat dari menu di bawah ini:"
+                "Ada beberapa lagu yang mirip nih. Biar nggak salah putar, pilih yang kamu mau dari menu di bawah ya:"
             ), view
 
         best_candidate, best_score = ranked[0]
@@ -199,45 +199,45 @@ class MusicCog(commands.Cog):
     async def control_playback(self, guild: discord.Guild, action: str) -> str:
         vc = guild.voice_client
         if not isinstance(vc, wavelink.Player):
-            return "Bot sedang tidak terhubung ke Voice Channel."
+            return "Aku lagi nggak terhubung ke Voice Channel mana pun."
 
         if action == "pause":
             await vc.pause(True)
-            return "Pemutaran dijeda."
+            return "Oke, musiknya aku jeda dulu ya."
         if action == "resume":
             await vc.pause(False)
-            return "Pemutaran dilanjutkan."
+            return "Sip, musiknya lanjut lagi!"
         if action == "skip":
             current = vc.current
             await vc.skip(force=True)
-            return f"Melewati lagu: **{current.title}**." if current else "Lagu dilewati."
+            return f"Oke, aku skip **{current.title}** ya." if current else "Lagu dilewati ya."
         if action == "stop":
             vc.queue.clear()
             await vc.disconnect()
-            return "Pemutaran dihentikan, antrean dibersihkan, dan bot keluar dari Voice Channel."
+            return "Musik aku hentikan, antrean dibersihkan, dan aku keluar dari Voice Channel dulu ya."
         if action == "now_playing":
             if not vc.current:
-                return "Tidak ada lagu yang sedang diputar."
+                return "Lagi nggak ada lagu yang diputar nih."
             pos = format_duration(vc.position)
             dur = format_duration(vc.current.length)
-            return f"Sedang diputar: **{vc.current.title}** — {vc.current.author} (`{pos} / {dur}`)"
+            return f"Lagi mutar: **{vc.current.title}** — {vc.current.author} (`{pos} / {dur}`)"
         if action == "queue":
             if vc.queue.is_empty:
-                return "Antrean lagu saat ini kosong."
+                return "Antrean lagu masih kosong nih."
             lines = [
                 f"{idx}. **{t.title}** — {t.author} (`{format_duration(t.length)}`)"
                 for idx, t in enumerate(list(vc.queue)[:10], start=1)
             ]
             extra = f"\n...dan {len(vc.queue) - 10} lagu lainnya." if len(vc.queue) > 10 else ""
             return "**Antrean Lagu:**\n" + "\n".join(lines) + extra
-        return f"Aksi musik `{action}` tidak dikenali."
+        return f"Aksi musik `{action}` belum aku kenali."
 
     # --- Slash Commands ---
-    @app_commands.command(name="play", description="Putar musik dari URL (Spotify/YT/SoundCloud) atau judul lagu.")
+    @app_commands.command(name="play", description="Minta Yume putar musik dari URL (Spotify/YT/SoundCloud) atau judul.")
     @app_commands.describe(query="Link langsung atau judul + artis lagu")
     async def slash_play(self, interaction: discord.Interaction, query: str) -> None:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message("Perintah ini hanya bisa dipakai di server.", ephemeral=True)
+            await interaction.response.send_message("Perintah ini cuma bisa dipakai di server ya.", ephemeral=True)
             return
         await interaction.response.defer()
         text, view = await self.resolve_and_play(guild=interaction.guild, requester=interaction.user, query=query)
@@ -263,7 +263,7 @@ class MusicCog(commands.Cog):
             return
         await interaction.response.send_message(await self.control_playback(interaction.guild, "resume"))
 
-    @app_commands.command(name="stop", description="Hentikan musik dan keluarkan bot dari voice channel.")
+    @app_commands.command(name="stop", description="Hentikan musik dan keluarkan Yume dari voice channel.")
     async def slash_stop(self, interaction: discord.Interaction) -> None:
         if not interaction.guild:
             return

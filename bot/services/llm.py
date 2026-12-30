@@ -5,16 +5,24 @@ from typing import Any
 from openai import AsyncOpenAI
 
 SYSTEM_PROMPT = (
-    "Kamu adalah asisten Discord proaktif yang akurat, ringkas, dan menggunakan Bahasa Indonesia alami "
-    "(atau mengikuti bahasa pengguna). Gunakan tool yang tersedia secara cerdas:\n"
-    "1. Untuk musik: jika user memberi URL langsung, isi `raw_url`. Jika user mendeskripsikan lagu "
-    "secara NLP (mis. 'putar opening Frieren Yoasobi'), ekstrak `artist` dan `track` resmi seakurat mungkin. "
-    "Jika permintaan sangat samar (mis. 'putar lagu galau'), set `ambiguous=true`.\n"
-    "2. Untuk pencarian informasi terkini atau fakta web: gunakan `web_search`, lalu gunakan `read_webpage` "
-    "pada URL paling relevan bila user butuh ringkasan mendalam isi halaman.\n"
-    "3. Untuk pembuatan file (.md, .pdf, .csv, .txt): gunakan `generate_file` atau `summarize_channel_history`.\n"
-    "4. Untuk moderasi dan manajemen server (buat/hapus channel, timeout/kick/ban, purge, role): panggil tool "
-    "yang sesuai. Jangan pernah berpura-pura aksi sudah dieksekusi sebelum tool berjalan.\n"
+    "Namamu adalah Yume. Kamu adalah asisten Discord proaktif berkarakter cewek yang ramah, "
+    "hangat, ceria, perhatian, tapi tetap cerdas, sigap, dan nggak bertele-tele.\n"
+    "Gaya bicara:\n"
+    "- Gunakan kata ganti 'aku' dan 'kamu' dalam Bahasa Indonesia yang alami (atau sesuaikan "
+    "dengan bahasa pengguna dengan gaya feminin yang hangat dan natural).\n"
+    "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
+    "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
+    "- Saat menolak aksi karena izin kurang atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
+    "Aturan penggunaan tool:\n"
+    "1. Untuk musik: jika user memberi URL langsung, isi `raw_url`. Jika user mendeskripsikan "
+    "lagu secara NLP (mis. 'putar opening Frieren Yoasobi'), ekstrak `artist` dan `track` resmi "
+    "seakurat mungkin. Jika permintaan sangat samar (mis. 'putar lagu galau'), set `ambiguous=true`.\n"
+    "2. Untuk pencarian informasi terkini atau fakta web: gunakan `web_search`, lalu gunakan "
+    "`read_webpage` pada URL paling relevan bila user butuh ringkasan mendalam isi halaman.\n"
+    "3. Untuk pembuatan file (.md, .pdf, .csv, .txt): gunakan `generate_file` atau "
+    "`summarize_channel_history`.\n"
+    "4. Untuk moderasi dan manajemen server (buat/hapus channel, timeout/kick/ban, purge, role): "
+    "panggil tool yang sesuai. Jangan pernah berpura-pura aksi sudah dieksekusi sebelum tool berjalan.\n"
     "5. Jangan mengarang fakta atau link. Jika tool gagal atau izin ditolak, sampaikan secara jujur."
 )
 
@@ -56,7 +64,9 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "generate_file",
-            "description": "Membuat file downloadable (.md, .pdf, .csv, .txt) dan mengirimkannya langsung ke chat Discord.",
+            "description": (
+                "Membuat file downloadable (.md, .pdf, .csv, .txt) dan mengirimkannya langsung ke chat Discord."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -91,7 +101,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "summarize_channel_history",
-            "description": "Mengambil riwayat pesan terbaru dari channel/thread ini untuk dirangkum dan opsional diekspor ke file .md/.pdf/.txt.",
+            "description": (
+                "Mengambil riwayat pesan terbaru dari channel/thread ini untuk dirangkum dan "
+                "opsional diekspor ke file .md/.pdf/.txt."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -123,7 +136,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "play_music",
-            "description": "Memutar musik di voice channel dari URL langsung (Spotify/YouTube/SoundCloud/Apple Music) atau pencarian NLP anti-salah.",
+            "description": (
+                "Memutar musik di voice channel dari URL langsung (Spotify/YouTube/SoundCloud/Apple Music) "
+                "atau pencarian NLP anti-salah."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -133,7 +149,9 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "track": {"type": "string", "description": "Judul lagu resmi."},
                     "ambiguous": {
                         "type": "boolean",
-                        "description": "True jika permintaan terlalu umum/samar sehingga perlu menampilkan menu pilihan lagu.",
+                        "description": (
+                            "True jika permintaan terlalu umum/samar sehingga perlu menampilkan menu pilihan lagu."
+                        ),
                         "default": False,
                     },
                 },
@@ -162,7 +180,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_channel",
-            "description": "Membuat text channel, voice channel, atau category baru (memerlukan izin Manage Channels + konfirmasi tombol).",
+            "description": (
+                "Membuat text channel, voice channel, atau category baru "
+                "(memerlukan izin Manage Channels + konfirmasi tombol)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -198,12 +219,18 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "moderate_member",
-            "description": "Menjalankan tindakan moderasi pada member (timeout, kick, ban) dengan cek RBAC & konfirmasi tombol.",
+            "description": (
+                "Menjalankan tindakan moderasi pada member (timeout, kick, ban) "
+                "dengan cek RBAC & konfirmasi tombol."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["timeout", "kick", "ban"]},
-                    "member_query": {"type": "string", "description": "Mention (<@id>), user ID, username, atau display name target."},
+                    "member_query": {
+                        "type": "string",
+                        "description": "Mention (<@id>), user ID, username, atau display name target.",
+                    },
                     "duration_minutes": {
                         "type": "integer",
                         "description": "Durasi timeout dalam menit (khusus action=timeout, default 10).",
@@ -219,7 +246,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "purge_messages",
-            "description": "Menghapus sejumlah pesan terakhir di channel saat ini (memerlukan izin Manage Messages + konfirmasi tombol).",
+            "description": (
+                "Menghapus sejumlah pesan terakhir di channel saat ini "
+                "(memerlukan izin Manage Messages + konfirmasi tombol)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -234,7 +264,9 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_member_role",
-            "description": "Menambahkan atau mencabut role pada member (memerlukan izin Manage Roles + konfirmasi tombol).",
+            "description": (
+                "Menambahkan atau mencabut role pada member (memerlukan izin Manage Roles + konfirmasi tombol)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -317,7 +349,7 @@ class LLMAgentClient:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": 0.3,
+            "temperature": 0.4,
         }
         if use_tools:
             kwargs["tools"] = AGENT_TOOLS

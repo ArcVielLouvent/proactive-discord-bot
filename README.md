@@ -1,6 +1,6 @@
-# Proactive Discord Bot
+# Yume — Proactive Discord Bot
 
-Bot Discord proaktif berbasis **Event-Driven + LLM Tool Calling** dengan 4 modul inti:
+**Yume** adalah bot Discord proaktif berkarakter cewek yang ramah, hangat, dan sigap, dibangun dengan arsitektur **Event-Driven + LLM Tool Calling** dan 4 modul inti:
 
 1. **Musik Multi-Platform + NLP Anti-Salah** — Didukung **Lavalink v4 + LavaSrc + YouTube Plugin** (YouTube Music, Spotify, SoundCloud, Apple Music, Deezer). Link langsung diteruskan tanpa LLM; permintaan bahasa alami diekstrak menjadi `artist` + `track`, dinilai dengan scoring anti-mismatch (menghindari *nightcore/cover/live/remix* kecuali diminta), dan menampilkan **Discord Select Menu** bila hasil ambigu.
 2. **Moderasi & Server Management Aman (NLP + RBAC + Konfirmasi)** — Pembuatan/penghapusan channel, timeout/kick/ban, purge pesan, dan manajemen role via bahasa alami. Setiap aksi melewati validasi permission + hierarki role di level kode (`bot/services/rbac.py`) serta **tombol Konfirmasi (`Eksekusi` / `Batal`)** sebelum dieksekusi.
@@ -20,6 +20,8 @@ cp .env.example .env
 # Edit .env dan isi DISCORD_TOKEN serta LLM_API_KEY
 docker compose up -d --build
 ```
+
+> **Tip Discord Developer Portal:** Atur nama aplikasi/bot menjadi **Yume** dan pasang foto profil cewek sesuai gaya servermu di menu **Bot -> Icon / Username**.
 
 ## Menjalankan Lokal (Tanpa Docker untuk Bot)
 
@@ -47,9 +49,9 @@ pytest -v
 
 ---
 
-## Contoh Penggunaan di Discord
+## Contoh Penggunaan dengan Yume di Discord
 
-- **Musik:** `@Bot putar lagu opening Frieren yang dinyanyiin Yoasobi` atau `/play https://open.spotify.com/track/...`
-- **Web Search + Baca Halaman:** `@Bot cari update terbaru Next.js 16 lalu rangkum fitur pentingnya`
-- **Buat File:** `@Bot rangkum 50 pesan terakhir di channel ini jadi file PDF` atau `@Bot buatkan tabel perbandingan PostgreSQL vs MySQL dalam format CSV`
-- **Server Management & Moderasi:** `@Bot buatkan text channel #riset-ai di kategori Projects` atau `@Bot timeout @user 15 menit karena spam`
+- **Musik:** `@Yume putar lagu opening Frieren yang dinyanyiin Yoasobi` atau `/play https://open.spotify.com/track/...`
+- **Web Search + Baca Halaman:** `@Yume cari update terbaru Next.js 16 lalu rangkum fitur pentingnya`
+- **Buat File:** `@Yume rangkum 50 pesan terakhir di channel ini jadi file PDF` atau `@Yume buatkan tabel perbandingan PostgreSQL vs MySQL dalam format CSV`
+- **Server Management & Moderasi:** `@Yume buatkan text channel #riset-ai di kategori Projects` atau `@Yume timeout @user 15 menit karena spam`

@@ -81,7 +81,7 @@ class ProactiveGuard:
 
 
 class ProactiveCog(commands.Cog):
-    """Proactive auto-moderation (cheap Layer 1) and unanswered-question helper."""
+    """Yume's proactive auto-moderation (cheap Layer 1) and unanswered-question helper."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -118,7 +118,8 @@ class ProactiveCog(commands.Cog):
                 try:
                     await message.delete()
                     await message.channel.send(
-                        f"{message.author.mention} pesan dihapus otomatis oleh proteksi anti-scam (`{scam_reason}`).",
+                        f"{message.author.mention} maaf ya, pesanmu aku hapus otomatis "
+                        f"karena terdeteksi indikasi scam/phishing (`{scam_reason}`).",
                         delete_after=12,
                     )
                 except discord.HTTPException:
@@ -128,7 +129,7 @@ class ProactiveCog(commands.Cog):
             if self.guard.record_and_check_flood(message.guild.id, message.author.id):
                 try:
                     await message.channel.send(
-                        f"{message.author.mention} mohon pelankan pengiriman pesan (deteksi spam/flood).",
+                        f"{message.author.mention} pelan-pelan kirim pesannya ya, jangan spam/flood di sini.",
                         delete_after=8,
                     )
                 except discord.HTTPException:

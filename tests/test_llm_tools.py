@@ -1,7 +1,13 @@
 import pytest
 
 from bot.config import Settings
-from bot.services.llm import AGENT_TOOLS, ChannelMemory, split_discord_message
+from bot.services.llm import AGENT_TOOLS, SYSTEM_PROMPT, ChannelMemory, split_discord_message
+
+
+def test_yume_persona_in_system_prompt() -> None:
+    assert "Yume" in SYSTEM_PROMPT
+    assert "cewek" in SYSTEM_PROMPT.lower()
+    assert "'aku'" in SYSTEM_PROMPT
 
 
 def test_agent_tools_schema_integrity() -> None:
