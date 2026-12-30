@@ -34,6 +34,24 @@ _TEXT_RESOURCE_EXTENSIONS = {
 }
 _MAX_EXTRACT_FILE_BYTES = 2 * 1024 * 1024  # 2 MB per file cap (keeps GCP e2-micro disk lean)
 
+# Deterministic routing rules to guarantee synced GitHub skills are actually loaded for matching tasks
+_SKILL_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pdf", (".pdf", " pdf", "pdf ", "laporan", "makalah", "ebook", "e-book", "brosur", "modul", "dokumen riset")),
+    ("docx", (".docx", "docx", " word", "ms word", "proposal", "surat resmi", "undangan", "notulen", "kontrak")),
+    ("pptx", (".pptx", "pptx", "powerpoint", "slide", "presentasi", "pitch deck", "deck")),
+    ("xlsx", (".xlsx", "xlsx", "excel", "spreadsheet", "anggaran", "budget", "keuangan", "tracker")),
+    (
+        "theme-factory",
+        ("desain", "design", "menarik", "estetik", "cantik", "visual", "tema", "warna", "layout", "infografis", "gambar"),
+    ),
+    ("canvas-design", ("poster", "flyer", "infografis", "visual", "desain menarik")),
+    ("frontend-design", (".html", "landing page", "halaman web", "ui ", "web page", "website")),
+    ("doc-coauthoring", ("proposal", "spesifikasi", "spec", "prd", "rfc", "whitepaper")),
+    ("internal-comms", ("pengumuman", "announcement", "memo", "newsletter", "status update")),
+    ("brainstorming", ("brainstorm", "ide proyek", "cari ide", "konsep")),
+    ("systematic-debugging", ("debug", "error ini", "kenapa bug", "troubleshoot")),
+)
+
 
 @dataclass(frozen=True)
 class SkillSource:
@@ -140,7 +158,6 @@ def parse_skill_markdown(raw_text: str, fallback_name: str) -> tuple[str, str, s
             if parsed.get("description"):
                 description = " ".join(str(parsed["description"]).split())
     except yaml.YAMLError:
-        # Resilient line-based fallback if frontmatter contains unquoted colons
         for line in frontmatter_raw.splitlines():
             if line.lower().startswith("name:"):
                 name = line.split(":", 1)[1].strip().strip("\"'") or name
@@ -177,7 +194,6 @@ def extract_skills_from_tarball(tar_bytes: bytes, target_dir: Path, subdir: str 
                 if len(member_parts) < 2:
                     continue
 
-                # Strip top-level GitHub tarball root folder (e.g. 'skills-main/')
                 rel_after_root = "/".join(member_parts[1:])
                 if prefix_match:
                     if not rel_after_root.startswith(prefix_match):
@@ -227,7 +243,7 @@ def _collect_resources(skill_dir: Path) -> tuple[str, ...]:
 
 
 class SkillRegistry:
-    """Loads, caches, and syncs Agent Skills (SKILL.md) from public GitHub repos & local dir."""
+    """Loads, caches, syncs, and auto-routes Agent Skills (SKILL.md) from public GitHub repos & local dir."""
 
     def __init__(
         self,
@@ -281,12 +297,10 @@ class SkillRegistry:
         """Scan local skills and cached GitHub skill repos into memory."""
         self._skills.clear()
 
-        # 1. Local custom skills first (highest priority)
         if self.local_dir.is_dir():
             for skill_md in sorted(self.local_dir.glob("*/SKILL.md")):
                 self._register_skill_dir(skill_md, source_repo="local", source_url="local")
 
-        # 2. Synced public GitHub repos in configured order
         for src in self.sources:
             repo_dir = self.cache_dir / src.cache_key
             if not repo_dir.is_dir():
@@ -368,7 +382,30 @@ class SkillRegistry:
                 return sk
         return None
 
-    def load_skill_instructions(self, name_or_id: str, max_chars: int = 14000) -> str:
+    def detect_relevant_skills(self, user_text: str, *, max_skills: int = 2) -> list[str]:
+        """Deterministically detect matching loaded skills so the LLM cannot silently skip them."""
+        lower = f" {(user_text or '').lower()} "
+        selected: list[str] = []
+
+        # 1. Explicit mention of any loaded skill ID (e.g. "pakai skill frontend-design")
+        for skill_id in self._skills:
+            if re.search(rf"\b{re.escape(skill_id)}\b", lower) and skill_id not in selected:
+                selected.append(skill_id)
+                if len(selected) >= max_skills:
+                    return selected
+
+        # 2. Intent keyword routing (PDF, DOCX, PPTX, XLSX, visual design, etc.)
+        for skill_id, keywords in _SKILL_TRIGGERS:
+            if skill_id not in self._skills or skill_id in selected:
+                continue
+            if any(kw in lower for kw in keywords):
+                selected.append(skill_id)
+                if len(selected) >= max_skills:
+                    return selected
+
+        return selected
+
+    def load_skill_instructions(self, name_or_id: str, max_chars: int = 12000) -> str:
         skill = self.get_skill(name_or_id)
         if skill is None:
             available = ", ".join(sorted(self._skills.keys())[:25])
@@ -386,14 +423,28 @@ class SkillRegistry:
             else "(tidak ada file tambahan)"
         )
         return (
-            f"### Skill Dimuat: {skill.name} (`{skill.skill_id}`)\n"
+            f"### Skill Aktif: {skill.name} (`{skill.skill_id}`)\n"
             f"Sumber: {skill.source_repo} ({skill.source_url})\n"
             f"Deskripsi: {description}\n"
-            f"File pendukung tersedia (bisa dibaca via `read_skill_resource`): {resource_block}\n"
-            f"Catatan eksekusi Discord: Kamu tidak punya shell terminal lokal—untuk menghasilkan dokumen "
-            f"final (.docx, .xlsx, .pptx, .pdf, .md, .csv, .txt, .html) dan mengirimkannya langsung ke chat, "
-            f"terapkan prinsip/struktur terbaik dari skill ini lalu panggil tool `generate_file`.\n\n"
+            f"File pendukung tersedia (`read_skill_resource`): {resource_block}\n"
+            f"Adaptasi Eksekusi Yume (PENTING): Terapkan standar desain, tipografi, struktur, dan kualitas dari "
+            f"skill ini menggunakan tool `search_images` (untuk mengambil gambar relevan dari web) dan "
+            f"`generate_file` (dengan `html_content` HTML+CSS penuh untuk `.pdf`/`.html`, `theme`, `images`, "
+            f"`charts`, `slides`, `sheets`). JANGAN keluarkan dokumen teks polos tanpa desain.\n\n"
             f"---\n{body_trimmed}"
+        )
+
+    def build_preloaded_skills_prompt(self, skill_ids: list[str], max_chars_each: int = 4500) -> str:
+        blocks: list[str] = []
+        for sid in skill_ids:
+            if self.get_skill(sid) is not None:
+                blocks.append(self.load_skill_instructions(sid, max_chars=max_chars_each))
+        if not blocks:
+            return ""
+        return (
+            "## INSTRUKSI SKILL YANG SUDAH DIMUAT OTOMATIS UNTUK TUGAS INI\n"
+            "Ikuti standar dan prinsip kualitas dari skill berikut:\n\n"
+            + "\n\n".join(blocks)
         )
 
     def read_skill_resource(self, name_or_id: str, relative_path: str, max_chars: int = 10000) -> str:
@@ -424,7 +475,7 @@ class SkillRegistry:
         if not self._skills:
             return ""
         lines = [
-            "Daftar Skill Terintegrasi (panggil tool `load_skill` terlebih dahulu saat permintaan user cocok):"
+            "Daftar Skill Terintegrasi (panggil `load_skill` untuk skill lain yang belum dimuat otomatis):"
         ]
         for sk in list(self._skills.values())[:max_skills]:
             short_desc = sk.description[:150]
