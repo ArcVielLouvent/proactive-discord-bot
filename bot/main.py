@@ -63,12 +63,13 @@ class ProactiveBot(commands.Bot):
         sync_status = await self.skills.sync(force=False)
         logger.info("Skill Registry siap: %d skill aktif (%s)", self.skills.count, sync_status)
 
-        music_cog = self.get_cog("MusicCog")
-        if music_cog is not None:
-            await music_cog.connect_lavalink()  # type: ignore[attr-defined]
-
         synced = await self.tree.sync()
         logger.info("Slash commands tersinkronisasi: %d perintah", len(synced))
+
+        # Connect Lavalink in background so slow/restarting Lavalink never blocks Discord login
+        music_cog = self.get_cog("MusicCog")
+        if music_cog is not None:
+            music_cog.start_lavalink_background()  # type: ignore[attr-defined]
 
     async def on_ready(self) -> None:
         activity = discord.Activity(
