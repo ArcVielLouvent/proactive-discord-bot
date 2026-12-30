@@ -38,13 +38,13 @@ class ProactiveBot(commands.Bot):
 
         super().__init__(command_prefix=settings.command_prefix, intents=intents)
         self.settings = settings
-        self._guild_synced = False
+        self._guild_cleanup_done = False
         self.llm = LLMAgentClient(
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
             model=settings.llm_model,
-            fallback_models=settings.llm_fallback_models,
             reasoning_effort=settings.llm_reasoning_effort,
+            fallback_models=settings.llm_fallback_models,
         )
         self.web_search = WebSearchService(
             tavily_api_key=settings.tavily_api_key,
@@ -59,25 +59,24 @@ class ProactiveBot(commands.Bot):
         )
         self.memory = ChannelMemory(max_messages=settings.memory_window_size)
 
-    async def _sync_guild_commands(self, guild: discord.Guild) -> None:
+    async def _clear_guild_command_duplicates(self, guild: discord.Guild) -> None:
+        """Remove legacy guild-scoped command copies so Discord only shows global commands once."""
         try:
-            self.tree.copy_global_to(guild=guild)
-            synced_guild = await self.tree.sync(guild=guild)
+            self.tree.clear_commands(guild=guild)
+            await self.tree.sync(guild=guild)
             logger.info(
-                "Slash commands guild '%s' (%s) aktif instan: %d perintah",
+                "Duplikat slash command khusus guild '%s' (%s) dibersihkan; hanya memakai global commands.",
                 guild.name,
                 guild.id,
-                len(synced_guild),
             )
         except discord.Forbidden:
             logger.error(
-                "Gagal sync slash commands di server '%s' (%s): Missing Access (403). "
-                "Undang ulang bot via OAuth2 dengan scope 'bot' DAN 'applications.commands' dicentang!",
+                "Gagal membersihkan guild commands di '%s' (%s): Missing Access (403).",
                 guild.name,
                 guild.id,
             )
         except Exception as exc:
-            logger.warning("Gagal sync slash commands untuk server '%s': %s", guild.name, exc)
+            logger.warning("Gagal membersihkan guild commands untuk '%s': %s", guild.name, exc)
 
     async def setup_hook(self) -> None:
         for ext in COGS:
@@ -111,13 +110,10 @@ class ProactiveBot(commands.Bot):
                 self.settings.llm_model,
                 ", ".join(self.settings.llm_fallback_models) or "-",
             )
-        if not self._guild_synced:
-            self._guild_synced = True
+        if not self._guild_cleanup_done:
+            self._guild_cleanup_done = True
             for guild in self.guilds:
-                await self._sync_guild_commands(guild)
-
-    async def on_guild_join(self, guild: discord.Guild) -> None:
-        await self._sync_guild_commands(guild)
+                await self._clear_guild_command_duplicates(guild)
 
 
 def main() -> None:
