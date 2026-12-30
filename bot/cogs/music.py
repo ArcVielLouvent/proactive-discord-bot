@@ -35,48 +35,68 @@ class MusicCog(commands.Cog):
         self._node_connected = False
         self._connect_task: asyncio.Task[None] | None = None
 
-    async def cog_unload(self) -> None:
-        if self._connect_task and not self._connect_task.done():
-            self._connect_task.cancel()
-
-    def is_lavalink_ready(self) -> bool:
-        return any(
-            node.status == wavelink.NodeStatus.CONNECTED
-            for node in wavelink.Pool.nodes.values()
-        )
+    def is_lavalink_connected(self) -> bool:
+        for node in wavelink.Pool.nodes.values():
+            if node.status == wavelink.NodeStatus.CONNECTED:
+                self._node_connected = True
+                return True
+        self._node_connected = False
+        return False
 
     def start_lavalink_background(self) -> None:
-        """Initiate Lavalink connection without blocking Discord Gateway startup."""
-        if self.is_lavalink_ready():
-            self._node_connected = True
+        """Kick off Lavalink connection asynchronously so Discord startup never blocks."""
+        if self.is_lavalink_connected():
             return
-        if self._connect_task and not self._connect_task.done():
+        if self._connect_task is not None and not self._connect_task.done():
             return
-        self._connect_task = asyncio.create_task(self._connect_loop())
+        self._connect_task = asyncio.create_task(self._connect_lavalink_worker())
 
-    async def _connect_loop(self) -> None:
+    async def _connect_lavalink_worker(self) -> None:
         try:
-            if not wavelink.Pool.nodes:
-                node = wavelink.Node(
-                    uri=self.bot.settings.lavalink_uri,
-                    password=self.bot.settings.lavalink_password,
-                )
-                await wavelink.Pool.connect(nodes=[node], client=self.bot, cache_capacity=100)
-            self._node_connected = self.is_lavalink_ready()
-            if self._node_connected:
-                logger.info("Terhubung ke Lavalink di %s", self.bot.settings.lavalink_uri)
+            await self.connect_lavalink()
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            self._node_connected = False
-            logger.warning("Koneksi background Lavalink gagal (%s): %s", self.bot.settings.lavalink_uri, exc)
+            logger.warning("Background koneksi Lavalink berhenti: %s", exc)
 
     async def connect_lavalink(self) -> bool:
-        if self.is_lavalink_ready():
-            self._node_connected = True
+        try:
+            if self.is_lavalink_connected():
+                return True
+
+            # Avoid registering duplicate nodes if one is already connecting/retrying
+            if "yume-lavalink" in wavelink.Pool.nodes:
+                existing = wavelink.Pool.nodes["yume-lavalink"]
+                if existing.status == wavelink.NodeStatus.CONNECTING:
+                    return False
+
+            node = wavelink.Node(
+                identifier="yume-lavalink",
+                uri=self.bot.settings.lavalink_uri,
+                password=self.bot.settings.lavalink_password,
+            )
+            await wavelink.Pool.connect(nodes=[node], client=self.bot, cache_capacity=100)
+            self._node_connected = self.is_lavalink_connected()
+            if self._node_connected:
+                logger.info("Terhubung ke Lavalink di %s", self.bot.settings.lavalink_uri)
+            return self._node_connected
+        except Exception as exc:
+            self._node_connected = False
+            logger.warning("Lavalink belum tersedia di %s: %s", self.bot.settings.lavalink_uri, exc)
+            return False
+
+    async def ensure_lavalink_ready(self, wait_timeout: float = 5.0) -> bool:
+        """Ensure Lavalink is connected without hanging Discord commands."""
+        if self.is_lavalink_connected():
             return True
+
         self.start_lavalink_background()
-        return self.is_lavalink_ready()
+        deadline = asyncio.get_running_loop().time() + wait_timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if self.is_lavalink_connected():
+                return True
+            await asyncio.sleep(0.5)
+        return self.is_lavalink_connected()
 
     @commands.Cog.listener()
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
@@ -129,10 +149,10 @@ class MusicCog(commands.Cog):
             return "Masuk ke Voice Channel dulu ya sebelum minta aku putar musik.", None
 
         voice_channel = requester.voice.channel
-        if not await self.connect_lavalink():
+        if not await self.ensure_lavalink_ready(wait_timeout=5.0):
             return (
-                "Server audio **Lavalink** lagi booting atau belum bisa aku hubungi. "
-                "Tunggu sebentar lalu coba lagi ya!"
+                "Server audio **Lavalink** masih booting atau belum bisa aku hubungi. "
+                "Tunggu sebentar lalu coba lagi ya."
             ), None
 
         direct_url = (raw_url or "").strip() or (extract_url(query) if is_direct_music_url(query) else None)

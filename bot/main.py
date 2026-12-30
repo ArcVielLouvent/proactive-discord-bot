@@ -63,10 +63,11 @@ class ProactiveBot(commands.Bot):
         sync_status = await self.skills.sync(force=False)
         logger.info("Skill Registry siap: %d skill aktif (%s)", self.skills.count, sync_status)
 
+        # Sync slash commands first so Yume is immediately usable even if Lavalink is still booting
         synced = await self.tree.sync()
         logger.info("Slash commands tersinkronisasi: %d perintah", len(synced))
 
-        # Connect Lavalink in background so slow/restarting Lavalink never blocks Discord login
+        # Connect Lavalink in background so wavelink retries never block Discord gateway login
         music_cog = self.get_cog("MusicCog")
         if music_cog is not None:
             music_cog.start_lavalink_background()  # type: ignore[attr-defined]
