@@ -83,10 +83,10 @@ class Settings:
     proactive_chat_enabled: bool = True
     proactive_chat_channel_ids: tuple[int, ...] = ()
     proactive_chat_ignore_channel_ids: tuple[int, ...] = ()
-    proactive_chat_cooldown_seconds: int = 60
+    proactive_chat_cooldown_seconds: int = 45
     proactive_chat_min_messages: int = 3
-    proactive_chat_active_window_seconds: int = 300
-    proactive_chat_debounce_seconds: float = 3.5
+    proactive_chat_debounce_seconds: float = 3.0
+    proactive_chat_active_window_seconds: int = 600
     proactive_help_channel_ids: tuple[int, ...] = ()
     proactive_help_delay_seconds: int = 900
     audit_log_channel_id: int | None = None
@@ -122,13 +122,11 @@ class Settings:
             proactive_chat_enabled=_parse_bool(os.getenv("PROACTIVE_CHAT_ENABLED"), True),
             proactive_chat_channel_ids=_parse_int_tuple(os.getenv("PROACTIVE_CHAT_CHANNEL_IDS")),
             proactive_chat_ignore_channel_ids=_parse_int_tuple(os.getenv("PROACTIVE_CHAT_IGNORE_CHANNEL_IDS")),
-            proactive_chat_cooldown_seconds=max(10, _parse_int(os.getenv("PROACTIVE_CHAT_COOLDOWN_SECONDS"), 60)),
-            proactive_chat_min_messages=max(1, min(20, _parse_int(os.getenv("PROACTIVE_CHAT_MIN_MESSAGES"), 3))),
+            proactive_chat_cooldown_seconds=max(10, _parse_int(os.getenv("PROACTIVE_CHAT_COOLDOWN_SECONDS"), 45)),
+            proactive_chat_min_messages=max(1, min(15, _parse_int(os.getenv("PROACTIVE_CHAT_MIN_MESSAGES"), 3))),
+            proactive_chat_debounce_seconds=max(1.0, min(15.0, _parse_float(os.getenv("PROACTIVE_CHAT_DEBOUNCE_SECONDS"), 3.0))),
             proactive_chat_active_window_seconds=max(
-                60, _parse_int(os.getenv("PROACTIVE_CHAT_ACTIVE_WINDOW_SECONDS"), 300)
-            ),
-            proactive_chat_debounce_seconds=max(
-                1.0, min(15.0, _parse_float(os.getenv("PROACTIVE_CHAT_DEBOUNCE_SECONDS"), 3.5))
+                60, _parse_int(os.getenv("PROACTIVE_CHAT_ACTIVE_WINDOW_SECONDS"), 600)
             ),
             proactive_help_channel_ids=_parse_int_tuple(os.getenv("PROACTIVE_HELP_CHANNEL_IDS")),
             proactive_help_delay_seconds=max(30, _parse_int(os.getenv("PROACTIVE_HELP_DELAY_SECONDS"), 900)),

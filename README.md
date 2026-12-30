@@ -1,15 +1,13 @@
 # Yume — Proactive Discord Bot
 
-**Yume** adalah bot Discord proaktif berkarakter cewek yang ramah, hangat, dan sigap, dibangun dengan arsitektur **Event-Driven + LLM Tool Calling + Agent Skills Registry** dan 5 modul inti:
+**Yume** adalah bot Discord AI proaktif berkarakter cewek yang ramah, hangat, dan sigap, dibangun dengan arsitektur **Event-Driven + LLM Tool Calling + Agent Skills Registry + Proactive Discussion Engine** dengan 6 kemampuan inti:
 
-1. **Sistem Skill Terintegrasi Langsung dari Repo Publik GitHub (`SKILL.md`)** — Yume otomatis menarik dan mengindeks puluhan skill berstandar terbuka dari repositori publik GitHub tanpa terkena rate-limit REST API (via tarball `codeload.github.com` + cache lokal di `data/skills/`):
-   - **`anthropics/skills`** (`skills/`): `docx`, `pdf`, `pptx`, `xlsx`, `doc-coauthoring`, `internal-comms`, `brand-guidelines`, `canvas-design`, `frontend-design`, `algorithmic-art`, `mcp-builder`, `skill-creator`, `theme-factory`, `web-artifacts-builder`, `webapp-testing`, `slack-gif-creator`, dll.
-   - **`obra/superpowers`** (`skills/`): `brainstorming`, `writing-plans`, `systematic-debugging`, `test-driven-development`, `requesting-code-review`, dll.
-   - Dapat ditambah repo publik GitHub lain melalui variabel `SKILL_REPOS` di `.env` atau skill lokal di folder `skills/`.
-2. **Engine Pembuat Dokumen & Artefak Lengkap** — Menghasilkan file asli siap unduh langsung ke Discord: **Word (`.docx`)**, **Excel multi-sheet + formula (`.xlsx`)**, **PowerPoint 16:9 + speaker notes (`.pptx`)**, **PDF (`.pdf`)**, **HTML (`.html`)**, **Markdown (`.md`)**, **CSV (`.csv`)**, dan **TXT (`.txt`)**, serta rangkuman riwayat channel.
-3. **Musik Multi-Platform + NLP Anti-Salah** — Didukung **Lavalink v4 + LavaSrc + YouTube Plugin** (YouTube Music, Spotify, SoundCloud, Apple Music, Deezer) dengan scoring anti-mismatch dan **Discord Select Menu** disambiguasi.
-4. **Moderasi & Server Management Aman (NLP + RBAC + Konfirmasi)** — Pembuatan/penghapusan channel, timeout/kick/ban, purge pesan, dan manajemen role dengan validasi permission + hierarki role di level kode (`bot/services/rbac.py`) serta **tombol Konfirmasi (`Eksekusi` / `Batal`)**.
-5. **Tanya Jawab + Web Search + Page Reader + Layer Proaktif** — Multi-provider search (**Tavily -> Brave -> DuckDuckGo gratis**), pembaca isi website (**r.jina.ai** + fallback **BeautifulSoup4** anti-SSRF), auto-delete scam/phishing, proteksi flood, dan *Unanswered Question Helper* opsional untuk `#help`.
+1. **Proaktif Ikut Nimbrung & Berdiskusi (Tanpa Perlu Di-Tag, Diam Saat Sepi)** — Yume menyimak obrolan aktif di channel (2-layer filter hemat token + debounce 3 detik + keputusan `[PASS]` mandiri). Saat server/channel ramai berdiskusi, ada yang melempar pertanyaan/opini terbuka, atau obrolan nyambung dengan Yume, ia langsung ikut nimbrung singkat dan natural. Saat channel sepi atau cuma pesan receh (`p`, `wkwk`, `ok`), Yume diam 100%. Bisa dikontrol langsung lewat `/proactive status`, `/proactive toggle`, dan `/proactive channel`.
+2. **Sistem Skill Terintegrasi Langsung dari Repo Publik GitHub (`SKILL.md`)** — Yume otomatis menarik dan mengindeks **34+ skill** berstandar terbuka dari **`anthropics/skills`** (`pdf`, `docx`, `pptx`, `xlsx`, `theme-factory`, `canvas-design`, `frontend-design`, `doc-coauthoring`, `internal-comms`, dll.) dan **`obra/superpowers`** (`brainstorming`, `writing-plans`, `systematic-debugging`, dll.) tanpa rate-limit REST API, dengan auto-loading wajib sesuai jenis tugas.
+3. **Engine Pembuat Dokumen Berdesain + Gambar + Grafik** — Menghasilkan dokumen publikasi siap unduh langsung ke Discord: **PDF via WeasyPrint (HTML+CSS)**, **Word (`.docx`)**, **PowerPoint 16:9 + kartu KPI (`.pptx`)**, **Excel multi-sheet + formula + native chart (`.xlsx`)**, **HTML (`.html`)**, **Markdown (`.md`)**, **CSV (`.csv`)**, dan **TXT (`.txt`)**, lengkap dengan pencarian gambar web (`search_images`) dan grafik visual otomatis.
+4. **Musik Multi-Platform + NLP Anti-Salah** — Didukung **Lavalink v4 + youtube-plugin 1.18.2 + LavaSrc 4.8.3** dengan scoring anti-mismatch dan **Discord Select Menu** disambiguasi.
+5. **Moderasi & Server Management Aman (NLP + RBAC + Konfirmasi)** — Pembuatan/penghapusan channel, timeout/kick/ban, purge pesan, dan manajemen role dengan validasi permission + hierarki role (`bot/services/rbac.py`) serta **tombol Konfirmasi (`Eksekusi` / `Batal`)**.
+6. **Web Search + Page Reader + Auto-Mod Layer 1** — Multi-provider search (**Tavily -> Brave -> DuckDuckGo**), pembaca halaman (**r.jina.ai** + **BeautifulSoup4** anti-SSRF), auto-delete scam/phishing, proteksi flood, dan *Unanswered Question Helper* untuk `#help`.
 
 ---
 
@@ -23,25 +21,12 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-## Menjalankan Unit Test Lokal
+## Contoh Penggunaan di Discord
 
-```bash
-pip install -r requirements.txt pytest pytest-asyncio ruff pyyaml
-ruff check bot tests
-pytest -v
-```
-
----
-
-## Contoh Penggunaan dengan Yume di Discord
-
-- **Cek & Sync Skill:** `/skills list`, `/skills info docx`, `/skills sync`
-- **Buat Dokumen Word / Excel / PPT / PDF:**
-  - `@Yume buatkan proposal kerja sama komunitas dalam file .docx`
-  - `@Yume buatkan tracker anggaran bulanan multi-sheet pakai formula SUM dalam file .xlsx`
-  - `@Yume buatkan slide presentasi 6 halaman tentang arsitektur microservices dalam file .pptx`
-  - `@Yume rangkum 50 pesan terakhir di channel ini jadi file PDF`
-- **Skill Lainnya:** `@Yume pakai skill brainstorming buat bantu aku rancang ide proyek SaaS` atau `@Yume buatkan landing page modern dalam file .html`
-- **Musik:** `@Yume putar lagu opening Frieren yang dinyanyiin Yoasobi` atau `/play https://open.spotify.com/track/...`
-- **Web Search + Baca Halaman:** `@Yume cari update terbaru Docker lalu rangkum poin pentingnya`
-- **Server Management & Moderasi:** `@Yume buatkan text channel #riset-ai di kategori Projects` atau `@Yume timeout @user 15 menit karena spam`
+- **Ngobrol Proaktif (Tanpa Tag):** Cukup ngobrol seperti biasa di channel bersama teman atau lempar pertanyaan/opini — Yume akan ikut nimbrung otomatis saat relevan, dan diam total saat channel sepi.
+- **Atur Mode Proaktif:** `/proactive status`, `/proactive channel mute`, `/proactive channel allow`, `/proactive toggle false`
+- **Cek & Sync Skill:** `/skills list`, `/skills info pdf`, `/skills sync`
+- **Buat Dokumen Berdesain + Gambar:**
+  - `@Yume buatkan laporan PDF tentang energi surya dengan desain menarik, tema emerald, disertai gambar dan grafik`
+  - `@Yume buatkan presentasi 5 slide .pptx tentang microservices tema midnight lengkap dengan gambar dan kartu statistik`
+- **Musik & Moderasi:** `/play <judul/link>`, `@Yume buatkan text channel #riset-ai`

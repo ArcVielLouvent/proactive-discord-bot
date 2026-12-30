@@ -24,7 +24,7 @@ from bot.ui.music_view import TrackDisambiguationView
 if TYPE_CHECKING:
     from bot.cogs.moderation import ModerationCog
     from bot.cogs.music import MusicCog
-    from bot.cogs.proactive import ProactiveCog
+    from bot.cogs.proactive import ChannelMessage, ProactiveCog
     from bot.main import ProactiveBot
 
 logger = logging.getLogger(__name__)
@@ -46,15 +46,24 @@ def _matches_name_call(content: str, bot_name: str) -> bool:
 
 
 class AgentCog(commands.Cog):
-    """Yume's LLM tool-calling orchestrator for Skills, Designed Docs, Q&A, Search, Music NLP, and Server Mgmt."""
+    """Yume's LLM tool-calling orchestrator for Skills, Designed Docs, Proactive Chat, Search, Music NLP, and Server Mgmt."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
 
-    def _notify_proactive_spoke(self, channel_id: int, content: str, *, proactive: bool = False) -> None:
-        proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
-        if proactive_cog is not None:
-            proactive_cog.mark_bot_spoke(channel_id, content=content, proactive=proactive)
+    def is_direct_trigger(self, message: discord.Message) -> bool:
+        """Return True if a Discord message directly mentions, replies to, or calls Yume by name."""
+        if not self.bot.user:
+            return False
+        if self.bot.user in message.mentions:
+            return True
+        if (
+            message.reference is not None
+            and isinstance(message.reference.resolved, discord.Message)
+            and message.reference.resolved.author.id == self.bot.user.id
+        ):
+            return True
+        return _matches_name_call(message.content, self.bot.settings.bot_name)
 
     async def _send_reply(
         self,
@@ -64,7 +73,6 @@ class AgentCog(commands.Cog):
         content: str,
         file: discord.File | None = None,
         view: discord.ui.View | None = None,
-        proactive: bool = False,
     ) -> discord.Message | None:
         chunks = split_discord_message(content)
         last_msg: discord.Message | None = None
@@ -87,10 +95,6 @@ class AgentCog(commands.Cog):
 
         if last_msg is not None and isinstance(view, (ConfirmActionView, TrackDisambiguationView)):
             view.message = last_msg
-
-        channel_id = getattr(channel, "id", 0)
-        if channel_id:
-            self._notify_proactive_spoke(channel_id, content[:500], proactive=proactive)
         return last_msg
 
     async def _summarize_channel(
@@ -158,70 +162,77 @@ class AgentCog(commands.Cog):
     async def maybe_chime_in(
         self,
         *,
-        guild: discord.Guild,
         channel: discord.abc.Messageable,
-        recent_context: list[str],
+        recent_messages: list[ChannelMessage],
         trigger_message: discord.Message,
-        reason: str,
-    ) -> bool:
-        """Evaluate active channel discussion and chime in naturally without being tagged, or stay quiet ([SKIP])."""
+    ) -> str | None:
+        """Evaluate live channel conversation and naturally join in without being tagged, or stay silent ([PASS])."""
         bot_name = self.bot.settings.bot_name
         channel_name = getattr(channel, "name", "general")
-        transcript = "\n".join(recent_context[-12:])
+        transcript_lines = [
+            f"{'[KAMU - ' + bot_name + ']' if m.is_bot else m.author_name}: {m.content}"
+            for m in recent_messages[-12:]
+        ]
+        transcript = "\n".join(transcript_lines)
 
         chime_system = (
-            f"Namamu adalah {bot_name}, member cewek yang ramah, hangat, asyik, cerdas, dan natural di server Discord "
-            f"'{guild.name}' (channel #{channel_name}).\n"
-            "Kamu sedang menyimak obrolan yang aktif dan kamu TIDAK di-tag.\n"
-            "TUGASMU:\n"
-            "1. Putuskan apakah momen ini pas untuk ikut nimbrung atau lebih baik diam menyimak.\n"
-            "2. Jawab TEPAT dengan `[SKIP]` (tanpa karakter/penjelasan lain) HANYA jika:\n"
-            "   - Obrolan terlalu privat/serius/sensitif antar 2 orang dan nggak enak disela,\n"
-            "   - Cuma pesan acak/singkat tanpa konteks jelas, atau\n"
-            "   - Pesannya jelas ditujukan khusus ke orang lain yang di-mention dan kamu tidak punya nilai tambah.\n"
-            "3. Jika topiknya diskusi seru, pertanyaan terbuka, curhat ringan, game/anime/tech/coding, debat ringan, "
-            "atau lanjutan obrolan denganmu -> IKUT NIMBRUNG secara natural!\n"
-            "ATURAN GAYA NIMBRUNG:\n"
-            "- Singkat & mengalir seperti chat Discord beneran (1–3 kalimat saja, JANGAN panjang kayak esai atau "
-            "format bullet-point formal kecuali memang menjawab pertanyaan teknis singkat).\n"
-            "- Gunakan bahasa Indonesia santai-alami ('aku'/'kamu' atau ikut gaya bahasa channel), hangat, "
-            "punya opini/tanggapan nyata atau bantu jawab pertanyaan yang dilempar ke grup.\n"
-            "- JANGAN pernah bilang 'Halo, maaf ikut nimbrung', 'Sebagai AI', atau 'Kalau butuh bantuan tag aku ya'."
+            f"Namamu adalah {bot_name}, anggota sekaligus asisten cewek yang hangat, seru, nyambung, dan ramah di server Discord ini.\n"
+            f"Saat ini kamu sedang menyimak obrolan santai di channel #{channel_name} TANPA di-tag.\n\n"
+            "Tugasmu:\n"
+            "1. Nilai apakah momen ini pas buat kamu ikut nimbrung berdiskusi bersama.\n"
+            "2. Jika obrolan sedang seru/relevan (membahas topik menarik, bertukar opini, tanya sesuatu, curhat santai, "
+            "atau seseorang merespons/melanjutkan obrolan denganmu), ikut nimbrung secara NATURAL seperti teman satu server:\n"
+            "   - Gunakan 'aku' dan bahasa santai-sopan yang cocok dengan vibe chat (Bahasa Indonesia / ikuti bahasa mereka).\n"
+            "   - Singkat dan pas (1–3 kalimat saja, jangan ceramah panjang lebar).\n"
+            "   - DILARANG keras memulai dengan kalimat kaku seperti 'Halo, aku lihat kalian sedang membahas...' atau 'Sebagai AI...'. "
+            "Langsung sambung saja ke topik yang sedang dibicarakan.\n"
+            "3. Jika obrolan tidak butuh komentar (misalnya urusan privat antar 2 orang, inside joke yang tidak jelas konteksnya, "
+            "hanya basa-basi kosong, atau kamu tidak punya hal berguna/menarik untuk ditambahkan), "
+            "WAJIB balas HANYA dengan satu token persis: `[PASS]` (tanpa teks tambahan apa pun)."
         )
 
-        chime_user = (
-            f"Alasan pemicu: {reason}\n"
-            f"Obrolan terbaru di #{channel_name}:\n{transcript}\n\n"
-            "Balas langsung sebagai nimbrung natural di chat (1-3 kalimat), atau `[SKIP]` jika sebaiknya diam:"
-        )
-
-        reply_msg = await self.bot.llm.complete(
+        response_msg = await self.bot.llm.complete(
             [
                 {"role": "system", "content": chime_system},
-                {"role": "user", "content": chime_user},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Percakapan terbaru di #{channel_name}:\n"
+                        f"{transcript}\n\n"
+                        "Tulis tanggapan nimbrung singkat yang natural, atau balas persis `[PASS]` jika sebaiknya diam:"
+                    ),
+                },
             ],
             use_tools=False,
         )
-        text = (reply_msg.content or "").strip()
-        if not text or "[SKIP]" in text.upper() or text.upper() == "SKIP":
-            logger.debug("Proactive chime-in dilewati ([SKIP]) di #%s", channel_name)
-            return False
 
-        # Reply directly to the message only when answering an open question; otherwise post naturally in-flow
-        target_reply = trigger_message if reason == "open-question" else None
-        async with channel.typing():
-            await self._send_reply(
-                channel=channel,
-                reply_to=target_reply,
-                content=text,
-                proactive=True,
-            )
+        raw_reply = (response_msg.content or "").strip()
+        if not raw_reply or "[pass]" in raw_reply.lower():
+            logger.info("Yume memilih [PASS] (diam) di #%s", channel_name)
+            return None
+
+        # Strip accidental speaker prefix if LLM mimics transcript format (e.g. "Yume: ...")
+        cleaned_reply = re.sub(
+            rf"^(?:\[?{re.escape(bot_name)}\]?\s*:\s*)",
+            "",
+            raw_reply,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not cleaned_reply or "[pass]" in cleaned_reply.lower():
+            return None
+
+        try:
+            async with channel.typing():
+                await channel.send(cleaned_reply[:1950])
+        except discord.HTTPException as exc:
+            logger.warning("Gagal mengirim pesan nimbrung di #%s: %s", channel_name, exc)
+            return None
 
         channel_id = getattr(channel, "id", 0)
         self.bot.memory.add(channel_id, "user", f"[{trigger_message.author.display_name}]: {trigger_message.content}")
-        self.bot.memory.add(channel_id, "assistant", text)
-        logger.info("Yume nimbrung proaktif di #%s (reason=%s): %s", channel_name, reason, text[:80])
-        return True
+        self.bot.memory.add(channel_id, "assistant", cleaned_reply)
+        logger.info("Yume ikut nimbrung di #%s: %s", channel_name, cleaned_reply[:90])
+        return cleaned_reply
 
     async def run_agent(
         self,
@@ -247,23 +258,13 @@ class AgentCog(commands.Cog):
             preloaded_skills=preloaded_prompt,
         )
 
-        # Inject recent ambient channel context so Yume knows what was just being discussed before being tagged
-        proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
-        ambient_block = ""
-        if proactive_cog is not None and channel_id:
-            recent_room = proactive_cog.tracker.get_recent_context(channel_id, limit=8)
-            if len(recent_room) > 1:
-                ambient_block = (
-                    "\n\nKonteks obrolan terbaru di channel ini (sebagai referensi jika user merujuk pesan sebelumnya):\n"
-                    + "\n".join(recent_room[:-1])
-                )
-
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt + ambient_block}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         messages.extend(history)
         messages.append({"role": "user", "content": f"[{author.display_name}]: {user_text}"})
 
         music_cog: MusicCog | None = self.bot.get_cog("MusicCog")  # type: ignore[assignment]
         mod_cog: ModerationCog | None = self.bot.get_cog("ModerationCog")  # type: ignore[assignment]
+        proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
 
         for _ in range(self.bot.settings.max_tool_iterations):
             assistant_msg = await self.bot.llm.complete(messages, use_tools=True)
@@ -275,6 +276,8 @@ class AgentCog(commands.Cog):
                 self.bot.memory.add(channel_id, "user", user_text)
                 self.bot.memory.add(channel_id, "assistant", final_text)
                 await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
+                if proactive_cog is not None:
+                    proactive_cog.notify_direct_bot_reply(channel_id, final_text)
                 return
 
             messages.append(serialize_assistant_tool_message(assistant_msg))
@@ -389,6 +392,8 @@ class AgentCog(commands.Cog):
                     self.bot.memory.add(channel_id, "user", user_text)
                     self.bot.memory.add(channel_id, "assistant", reply_text)
                     await self._send_reply(channel=channel, reply_to=reply_to, content=reply_text, file=dfile)
+                    if proactive_cog is not None:
+                        proactive_cog.notify_direct_bot_reply(channel_id, reply_text)
                     return
 
                 elif fn_name == "summarize_channel_history":
@@ -402,6 +407,8 @@ class AgentCog(commands.Cog):
                     self.bot.memory.add(channel_id, "user", user_text)
                     self.bot.memory.add(channel_id, "assistant", text[:1500])
                     await self._send_reply(channel=channel, reply_to=reply_to, content=text, file=dfile)
+                    if proactive_cog is not None:
+                        proactive_cog.notify_direct_bot_reply(channel_id, text[:300])
                     return
 
                 elif fn_name == "play_music":
@@ -511,6 +518,8 @@ class AgentCog(commands.Cog):
         self.bot.memory.add(channel_id, "user", user_text)
         self.bot.memory.add(channel_id, "assistant", final_text)
         await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
+        if proactive_cog is not None:
+            proactive_cog.notify_direct_bot_reply(channel_id, final_text)
 
     async def answer_proactively(self, message: discord.Message) -> None:
         async with message.channel.typing():
@@ -538,18 +547,10 @@ class AgentCog(commands.Cog):
         ):
             return
 
-        bot_name = self.bot.settings.bot_name
-        is_mentioned = self.bot.user in message.mentions
-        is_reply_to_bot = (
-            message.reference is not None
-            and isinstance(message.reference.resolved, discord.Message)
-            and message.reference.resolved.author.id == self.bot.user.id
-        )
-        is_called_by_name = _matches_name_call(message.content, bot_name)
-
-        if not (is_mentioned or is_reply_to_bot or is_called_by_name):
+        if not self.is_direct_trigger(message):
             return
 
+        bot_name = self.bot.settings.bot_name
         user_text = _strip_bot_mention(message.content, self.bot.user.id, bot_name)
         if not user_text:
             await message.reply(
