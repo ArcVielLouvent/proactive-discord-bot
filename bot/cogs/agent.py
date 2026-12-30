@@ -143,8 +143,8 @@ class AgentCog(commands.Cog):
     ) -> None:
         channel_id = getattr(channel, "id", 0)
         history = self.bot.memory.get(channel_id)
+        system_prompt = build_system_prompt(self.bot.skills.build_catalog_prompt())
 
-        system_prompt = build_system_prompt(self.bot.skills.build_prompt_catalog())
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         messages.extend(history)
         messages.append({"role": "user", "content": f"[{author.display_name}]: {user_text}"})
@@ -175,48 +175,45 @@ class AgentCog(commands.Cog):
                     args = {}
 
                 if fn_name == "list_skills":
-                    if not self.bot.skills.all_skills():
-                        await self.bot.skills.sync()
-                    found = self.bot.skills.search_skills(
-                        str(args.get("query", "")),
-                        limit=max(1, min(30, int(args.get("limit", 15)))),
-                    )
-                    if not found:
-                        tool_out = "Tidak ada skill yang cocok dengan pencarian tersebut."
+                    matched = self.bot.skills.list_skills(str(args.get("query", "")))
+                    if not matched:
+                        tool_out = "Tidak ada skill yang cocok."
                     else:
                         tool_out = "\n".join(
-                            f"- {s.name} ({s.repo}): {s.description}"
-                            + (f" | files: {', '.join(s.resource_files[:6])}" if s.resource_files else "")
-                            for s in found
+                            f"- {sk.skill_id} [{sk.source_repo}]: {sk.description}" for sk in matched
                         )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "load_skill":
-                    if not self.bot.skills.all_skills():
-                        await self.bot.skills.sync()
-                    req_name = str(args.get("skill_name", "")).strip()
-                    res_path = str(args.get("resource_path", "")).strip()
-                    entry = self.bot.skills.get_skill(req_name)
+                    skill_text = self.bot.skills.load_skill_instructions(str(args.get("skill_name", "")))
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": skill_text})
 
-                    if not entry:
-                        suggestions = self.bot.skills.search_skills(req_name, limit=5)
-                        hint = ", ".join(s.name for s in suggestions) or "gunakan list_skills"
-                        tool_out = f"Skill `{req_name}` tidak ditemukan. Alternatif terdekat: {hint}"
-                    elif res_path:
-                        try:
-                            res_content = await self.bot.skills.load_resource(entry, res_path)
-                            tool_out = f"=== Resource `{res_path}` dari skill `{entry.name}` ===\n{res_content}"
-                        except Exception as exc:
-                            tool_out = f"Gagal memuat resource `{res_path}`: {exc}"
-                    else:
-                        res_list = ", ".join(entry.resource_files[:15]) if entry.resource_files else "-"
-                        tool_out = (
-                            f"=== Skill: {entry.name} ({entry.repo}) ===\n"
-                            f"Sumber: {entry.github_url}\n"
-                            f"File referensi tambahan: {res_list}\n\n"
-                            f"{entry.instructions[:14000]}"
+                elif fn_name == "read_skill_resource":
+                    resource_text = self.bot.skills.read_skill_resource(
+                        str(args.get("skill_name", "")),
+                        str(args.get("relative_path", "")),
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": resource_text})
+
+                elif fn_name == "sync_skills":
+                    if guild and isinstance(author, discord.Member) and not author.guild_permissions.manage_guild:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": "Ditolak: hanya admin dengan izin Manage Server yang bisa sync skill.",
+                            }
                         )
-                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+                    else:
+                        sync_res = await self.bot.skills.sync(force=True)
+                        summary = ", ".join(f"{repo}={status}" for repo, status in sync_res.items())
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": f"Sync selesai ({self.bot.skills.count} skill aktif): {summary}",
+                            }
+                        )
 
                 elif fn_name == "web_search":
                     results = await self.bot.web_search.search(
@@ -235,23 +232,15 @@ class AgentCog(commands.Cog):
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": page_text})
 
                 elif fn_name == "generate_file":
-                    try:
-                        generated = create_file(
-                            filename=str(args.get("filename", "dokumen.md")),
-                            content=str(args.get("content", "")),
-                            title=args.get("title"),
-                            headers=args.get("headers"),
-                            rows=args.get("rows"),
-                            sheets=args.get("sheets"),
-                            slides=args.get("slides"),
-                            theme=str(args.get("theme", "light")),
-                        )
-                    except Exception as exc:
-                        messages.append(
-                            {"role": "tool", "tool_call_id": tc.id, "content": f"Gagal membuat file: {exc}"}
-                        )
-                        continue
-
+                    generated = create_file(
+                        filename=str(args.get("filename", "dokumen.md")),
+                        content=str(args.get("content", "")),
+                        title=args.get("title"),
+                        headers=args.get("headers"),
+                        rows=args.get("rows"),
+                        sheets=args.get("sheets"),
+                        slides=args.get("slides"),
+                    )
                     dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
                     reply_text = f"Sudah jadi ya! Ini file `{generated.filename}` untukmu:"
                     self.bot.memory.add(channel_id, "user", user_text)
@@ -420,7 +409,8 @@ class AgentCog(commands.Cog):
         if not user_text:
             await message.reply(
                 "Hai! Aku Yume ✨ Ada yang bisa aku bantu? Kamu bisa minta aku putar musik, "
-                "cari info web, bikinin dokumen (Word/Excel/PPT/PDF), pakai skill dari GitHub, atau urus server."
+                "cari info web, bikinin dokumen (.docx/.xlsx/.pptx/.pdf), rangkum chat, "
+                "atau pakai skill dari GitHub (`/skills list`)."
             )
             return
 
@@ -457,7 +447,7 @@ class AgentCog(commands.Cog):
 
     @app_commands.command(
         name="ask",
-        description="Ngobrol atau minta bantuan Yume (skill GitHub, dokumen, web search, musik, server).",
+        description="Ngobrol atau minta bantuan Yume (skills, buat dokumen, web search, musik, kelola server).",
     )
     @app_commands.describe(prompt="Permintaan kamu untuk Yume dalam bahasa alami")
     async def slash_ask(self, interaction: discord.Interaction, prompt: str) -> None:

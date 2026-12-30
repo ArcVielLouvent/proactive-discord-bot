@@ -6,7 +6,7 @@ from discord.ext import commands
 
 from bot.config import Settings
 from bot.services.llm import ChannelMemory, LLMAgentClient
-from bot.services.skills import SkillRegistry
+from bot.services.skill_registry import SkillRegistry
 from bot.services.web_search import WebSearchService
 
 logging.basicConfig(
@@ -45,23 +45,23 @@ class ProactiveBot(commands.Bot):
             brave_api_key=settings.brave_api_key,
         )
         self.skills = SkillRegistry(
-            repo_specs=settings.skill_repos,
+            sources=settings.skill_repos,
             cache_dir=settings.skills_cache_dir,
+            local_dir=settings.skills_local_dir,
             cache_ttl_seconds=settings.skills_cache_ttl_seconds,
             github_token=settings.github_token,
         )
         self.memory = ChannelMemory(max_messages=settings.memory_window_size)
 
     async def setup_hook(self) -> None:
-        try:
-            counts = await self.skills.sync()
-            logger.info("Skill GitHub siap (%d total): %s", len(self.skills.all_skills()), counts)
-        except Exception as exc:
-            logger.warning("Sinkronisasi awal skill gagal (akan dicoba ulang saat dibutuhkan): %s", exc)
-
         for ext in COGS:
             await self.load_extension(ext)
             logger.info("Cog dimuat: %s", ext)
+
+        # Load cached/local skills and sync from public GitHub repos if cache is empty or stale
+        self.skills.load_from_disk()
+        sync_status = await self.skills.sync(force=False)
+        logger.info("Skill Registry siap: %d skill aktif (%s)", self.skills.count, sync_status)
 
         music_cog = self.get_cog("MusicCog")
         if music_cog is not None:
