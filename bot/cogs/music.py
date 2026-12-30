@@ -34,6 +34,11 @@ class MusicCog(commands.Cog):
         self.bot = bot
         self._node_connected = False
         self._connect_task: asyncio.Task[None] | None = None
+        self._text_channels: dict[int, discord.abc.Messageable] = {}
+
+    async def cog_unload(self) -> None:
+        if self._connect_task and not self._connect_task.done():
+            self._connect_task.cancel()
 
     def is_lavalink_connected(self) -> bool:
         for node in wavelink.Pool.nodes.values():
@@ -64,7 +69,6 @@ class MusicCog(commands.Cog):
             if self.is_lavalink_connected():
                 return True
 
-            # Avoid registering duplicate nodes if one is already connecting/retrying
             if "yume-lavalink" in wavelink.Pool.nodes:
                 existing = wavelink.Pool.nodes["yume-lavalink"]
                 if existing.status == wavelink.NodeStatus.CONNECTING:
@@ -102,6 +106,25 @@ class MusicCog(commands.Cog):
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
         self._node_connected = True
         logger.info("Lavalink node siap: %s (resumed=%s)", payload.node.identifier, payload.resumed)
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload) -> None:
+        player = payload.player
+        track = payload.track
+        exc_info = payload.exception
+        message = exc_info.get("message") or exc_info.get("cause") or "Kendala tidak diketahui dari sumber audio."
+        logger.error("TrackException untuk '%s': %s", track.title, exc_info)
+
+        if player and player.guild:
+            channel = self._text_channels.get(player.guild.id)
+            if channel is not None:
+                try:
+                    await channel.send(
+                        f"Maaf ya, gagal memutar **{track.title}** karena kendala dari sumber audio:\n"
+                        f"`{str(message)[:300]}`"
+                    )
+                except discord.HTTPException:
+                    pass
 
     async def _ensure_player(
         self,
@@ -144,7 +167,11 @@ class MusicCog(commands.Cog):
         artist: str = "",
         track: str = "",
         ambiguous: bool = False,
+        text_channel: discord.abc.Messageable | None = None,
     ) -> tuple[str, discord.ui.View | None]:
+        if text_channel is not None:
+            self._text_channels[guild.id] = text_channel
+
         if not requester.voice or not requester.voice.channel:
             return "Masuk ke Voice Channel dulu ya sebelum minta aku putar musik.", None
 
@@ -191,7 +218,6 @@ class MusicCog(commands.Cog):
         found_playables: list[wavelink.Playable] = []
         for sq in search_queries:
             try:
-                # source=None ensures explicit Lavalink prefixes (ytmsearch:/spsearch:/ytsearch:) are not double-prefixed
                 res = await wavelink.Playable.search(sq, source=None)
                 if isinstance(res, wavelink.Playlist):
                     found_playables = list(res.tracks[:8])
@@ -284,7 +310,12 @@ class MusicCog(commands.Cog):
             await interaction.response.send_message("Perintah ini cuma bisa dipakai di server ya.", ephemeral=True)
             return
         await interaction.response.defer()
-        text, view = await self.resolve_and_play(guild=interaction.guild, requester=interaction.user, query=query)
+        text, view = await self.resolve_and_play(
+            guild=interaction.guild,
+            requester=interaction.user,
+            query=query,
+            text_channel=interaction.channel,
+        )
         msg = await interaction.followup.send(content=text, view=view or discord.utils.MISSING, wait=True)
         if isinstance(view, TrackDisambiguationView):
             view.message = msg
