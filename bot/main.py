@@ -6,6 +6,7 @@ from discord.ext import commands
 
 from bot.config import Settings
 from bot.services.llm import ChannelMemory, LLMAgentClient
+from bot.services.skills import SkillRegistry
 from bot.services.web_search import WebSearchService
 
 logging.basicConfig(
@@ -18,6 +19,7 @@ COGS = (
     "bot.cogs.music",
     "bot.cogs.moderation",
     "bot.cogs.proactive",
+    "bot.cogs.skills",
     "bot.cogs.agent",
 )
 
@@ -42,9 +44,21 @@ class ProactiveBot(commands.Bot):
             tavily_api_key=settings.tavily_api_key,
             brave_api_key=settings.brave_api_key,
         )
+        self.skills = SkillRegistry(
+            repo_specs=settings.skill_repos,
+            cache_dir=settings.skills_cache_dir,
+            cache_ttl_seconds=settings.skills_cache_ttl_seconds,
+            github_token=settings.github_token,
+        )
         self.memory = ChannelMemory(max_messages=settings.memory_window_size)
 
     async def setup_hook(self) -> None:
+        try:
+            counts = await self.skills.sync()
+            logger.info("Skill GitHub siap (%d total): %s", len(self.skills.all_skills()), counts)
+        except Exception as exc:
+            logger.warning("Sinkronisasi awal skill gagal (akan dicoba ulang saat dibutuhkan): %s", exc)
+
         for ext in COGS:
             await self.load_extension(ext)
             logger.info("Cog dimuat: %s", ext)

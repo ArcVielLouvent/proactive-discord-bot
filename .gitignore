@@ -7,9 +7,9 @@ env/
 .env
 .pytest_cache/
 .ruff_cache/
+.skills_cache/
 *.log
 lavalink/plugins/
-data/skills/
 dist/
 build/
 *.egg-info/

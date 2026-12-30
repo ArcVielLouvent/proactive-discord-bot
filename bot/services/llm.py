@@ -13,20 +13,92 @@ SYSTEM_PROMPT = (
     "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
     "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
     "- Saat menolak aksi karena izin kurang atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
-    "Aturan penggunaan tool:\n"
-    "1. Untuk musik: jika user memberi URL langsung, isi `raw_url`. Jika user mendeskripsikan "
-    "lagu secara NLP (mis. 'putar opening Frieren Yoasobi'), ekstrak `artist` dan `track` resmi "
-    "seakurat mungkin. Jika permintaan sangat samar (mis. 'putar lagu galau'), set `ambiguous=true`.\n"
-    "2. Untuk pencarian informasi terkini atau fakta web: gunakan `web_search`, lalu gunakan "
-    "`read_webpage` pada URL paling relevan bila user butuh ringkasan mendalam isi halaman.\n"
-    "3. Untuk pembuatan file (.md, .pdf, .csv, .txt): gunakan `generate_file` atau "
-    "`summarize_channel_history`.\n"
-    "4. Untuk moderasi dan manajemen server (buat/hapus channel, timeout/kick/ban, purge, role): "
-    "panggil tool yang sesuai. Jangan pernah berpura-pura aksi sudah dieksekusi sebelum tool berjalan.\n"
-    "5. Jangan mengarang fakta atau link. Jika tool gagal atau izin ditolak, sampaikan secara jujur."
+    "Aturan penggunaan tool & sistem skill:\n"
+    "1. **Sistem Skill GitHub Publik**: Kamu terintegrasi langsung dengan direktori skill publik "
+    "dari GitHub (`anthropics/skills`, `obra/superpowers`, `addyosmani/agent-skills`, dsb.). "
+    "Sebelum membuat dokumen (`.docx`, `.pdf`, `.pptx`, `.xlsx`, `.html`), merancang UI, "
+    "menulis rencana teknis, debugging, atau tugas spesialisasi lainnya, panggil `load_skill` "
+    "terlebih dahulu untuk membaca panduan terbaik skill tersebut, lalu terapkan langsung.\n"
+    "2. **Pembuatan Dokumen & File**: Gunakan `generate_file` untuk menghasilkan dokumen "
+    "(`.docx`, `.xlsx`, `.pptx`, `.pdf`, `.md`, `.csv`, `.txt`, `.html`) atau "
+    "`summarize_channel_history` untuk merangkum riwayat chat channel.\n"
+    "   - Untuk `.xlsx`, isi `sheets` (multi-sheet) atau `headers` + `rows` (boleh pakai rumus Excel `=SUM(...)`).\n"
+    "   - Untuk `.pptx`, isi `slides` secara terstruktur (`title`, `subtitle`, `bullets`, `notes`) dan `theme`.\n"
+    "   - Untuk `.docx` / `.pdf`, tulis struktur Markdown rapi (heading, daftar, tabel) di `content`.\n"
+    "3. **Musik**: Jika user memberi URL langsung, isi `raw_url`. Jika user mendeskripsikan lagu "
+    "secara NLP (mis. 'putar opening Frieren Yoasobi'), ekstrak `artist` dan `track` resmi "
+    "seakurat mungkin. Jika permintaan sangat samar, set `ambiguous=true`.\n"
+    "4. **Web Search**: Gunakan `web_search`, lalu `read_webpage` pada URL relevan bila butuh isi mendalam.\n"
+    "5. **Moderasi & Manajemen Server**: Panggil tool yang sesuai (buat/hapus channel, timeout/kick/ban, "
+    "purge, role). Jangan pernah berpura-pura aksi sudah dieksekusi sebelum tool berjalan.\n"
+    "6. Jangan mengarang fakta atau link. Jika tool gagal atau izin ditolak, sampaikan secara jujur."
 )
 
+
+def build_system_prompt(skill_catalog: str = "") -> str:
+    """Attach the live synced GitHub skill catalog to Yume's base system prompt."""
+    clean_catalog = (skill_catalog or "").strip()
+    if not clean_catalog:
+        return SYSTEM_PROMPT
+    return (
+        f"{SYSTEM_PROMPT}\n\n"
+        "### Katalog Skill Tersedia (Tersinkronisasi Langsung dari Repo GitHub Publik)\n"
+        "Panggil `load_skill(skill_name=...)` untuk memuat instruksi lengkap sebelum mengeksekusi tugas terkait, "
+        "atau `list_skills(query=...)` untuk mencari skill lain:\n"
+        f"{clean_catalog}"
+    )
+
+
 AGENT_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_skills",
+            "description": (
+                "Mencari atau melihat daftar skill dari repositori GitHub publik yang terhubung "
+                "(dokumen docx/pdf/pptx/xlsx, desain, brainstorming, engineering, dll.)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Kata kunci pencarian skill (kosongkan untuk melihat daftar umum).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Jumlah maksimal skill yang ditampilkan (1-30).",
+                        "default": 15,
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": (
+                "Memuat instruksi lengkap (`SKILL.md`) atau file referensi tambahan dari sebuah skill "
+                "GitHub agar Yume bisa mengikuti standar terbaiknya sebelum menghasilkan dokumen atau jawaban."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_name": {
+                        "type": "string",
+                        "description": "Nama skill (mis. `docx`, `xlsx`, `pptx`, `pdf`, `doc-coauthoring`, `brainstorming`).",
+                    },
+                    "resource_path": {
+                        "type": "string",
+                        "description": "Path file referensi tambahan opsional di dalam folder skill (mis. `ooxml.md`).",
+                    },
+                },
+                "required": ["skill_name"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -65,35 +137,72 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_file",
             "description": (
-                "Membuat file downloadable (.md, .pdf, .csv, .txt) dan mengirimkannya langsung ke chat Discord."
+                "Membuat file dokumen siap unduh (.docx, .xlsx, .pptx, .pdf, .md, .csv, .txt, .html) "
+                "dan mengirimkannya langsung ke chat Discord."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": {
                         "type": "string",
-                        "description": "Nama file dengan ekstensi (.md, .pdf, .csv, atau .txt).",
+                        "description": "Nama file dengan ekstensi (.docx, .xlsx, .pptx, .pdf, .md, .csv, .txt, .html).",
                     },
                     "content": {
                         "type": "string",
-                        "description": "Isi lengkap dokumen (untuk .md, .pdf, .txt, atau CSV mentah).",
+                        "description": "Isi dokumen (Markdown untuk .docx/.pdf/.md, HTML untuk .html, atau teks/CSV).",
                     },
                     "title": {
                         "type": "string",
-                        "description": "Judul dokumen opsional (khususnya untuk PDF).",
+                        "description": "Judul dokumen/presentasi/sheet opsional.",
                     },
                     "headers": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Header kolom opsional khusus untuk file .csv.",
+                        "description": "Header kolom untuk .csv atau single-sheet .xlsx.",
                     },
                     "rows": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "string"}},
-                        "description": "Baris data terstruktur opsional khusus untuk file .csv.",
+                        "description": "Baris data untuk .csv atau single-sheet .xlsx (mendukung angka & rumus `=SUM(...)`).",
+                    },
+                    "sheets": {
+                        "type": "array",
+                        "description": "Daftar sheet terstruktur khusus untuk workbook .xlsx multi-sheet.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "headers": {"type": "array", "items": {"type": "string"}},
+                                "rows": {
+                                    "type": "array",
+                                    "items": {"type": "array", "items": {"type": "string"}},
+                                },
+                            },
+                            "required": ["name"],
+                        },
+                    },
+                    "slides": {
+                        "type": "array",
+                        "description": "Daftar slide terstruktur khusus untuk presentasi .pptx.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "subtitle": {"type": "string"},
+                                "bullets": {"type": "array", "items": {"type": "string"}},
+                                "notes": {"type": "string"},
+                            },
+                            "required": ["title"],
+                        },
+                    },
+                    "theme": {
+                        "type": "string",
+                        "enum": ["light", "dark"],
+                        "description": "Tema visual untuk presentasi .pptx (default: light).",
+                        "default": "light",
                     },
                 },
-                "required": ["filename", "content"],
+                "required": ["filename"],
             },
         },
     },
@@ -103,7 +212,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "summarize_channel_history",
             "description": (
                 "Mengambil riwayat pesan terbaru dari channel/thread ini untuk dirangkum dan "
-                "opsional diekspor ke file .md/.pdf/.txt."
+                "opsional diekspor ke file .md/.pdf/.docx/.txt."
             ),
             "parameters": {
                 "type": "object",
@@ -115,13 +224,13 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     },
                     "output_format": {
                         "type": "string",
-                        "enum": ["chat", "md", "pdf", "txt"],
+                        "enum": ["chat", "md", "pdf", "docx", "txt"],
                         "description": "Format hasil ringkasan.",
                         "default": "chat",
                     },
                     "filename": {
                         "type": "string",
-                        "description": "Nama file jika output_format berupa md, pdf, atau txt.",
+                        "description": "Nama file jika output_format berupa md, pdf, docx, atau txt.",
                     },
                     "focus": {
                         "type": "string",
