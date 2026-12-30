@@ -288,7 +288,46 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-_VALID_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
+
+def _extract_extra_content(obj: Any) -> Any:
+    """Extract provider-specific extra_content (e.g. Gemini 3/4 thought_signature) if present."""
+    direct = getattr(obj, "extra_content", None)
+    if direct is not None:
+        return direct
+    model_extra = getattr(obj, "model_extra", None)
+    if isinstance(model_extra, dict) and "extra_content" in model_extra:
+        return model_extra["extra_content"]
+    if isinstance(obj, dict) and "extra_content" in obj:
+        return obj["extra_content"]
+    return None
+
+
+def serialize_assistant_tool_message(assistant_msg: Any) -> dict[str, Any]:
+    """Serialize assistant tool_calls while preserving Gemini 3/4 thought_signature metadata."""
+    serialized_calls: list[dict[str, Any]] = []
+    for tc in assistant_msg.tool_calls or []:
+        call_dict: dict[str, Any] = {
+            "id": tc.id,
+            "type": "function",
+            "function": {
+                "name": tc.function.name,
+                "arguments": tc.function.arguments,
+            },
+        }
+        tc_extra = _extract_extra_content(tc)
+        if tc_extra is not None:
+            call_dict["extra_content"] = tc_extra
+        serialized_calls.append(call_dict)
+
+    payload: dict[str, Any] = {
+        "role": "assistant",
+        "content": assistant_msg.content or "",
+        "tool_calls": serialized_calls,
+    }
+    msg_extra = _extract_extra_content(assistant_msg)
+    if msg_extra is not None:
+        payload["extra_content"] = msg_extra
+    return payload
 
 
 def split_discord_message(text: str, limit: int = 1950) -> list[str]:
@@ -350,30 +389,22 @@ class LLMAgentClient:
         self.reasoning_effort = reasoning_effort.strip().lower()
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
 
-    def build_request_kwargs(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        use_tools: bool = True,
-    ) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.4,
-        }
-        if self.reasoning_effort in _VALID_REASONING_EFFORTS:
-            kwargs["reasoning_effort"] = self.reasoning_effort
-        if use_tools:
-            kwargs["tools"] = AGENT_TOOLS
-            kwargs["tool_choice"] = "auto"
-        return kwargs
-
     async def complete(
         self,
         messages: list[dict[str, Any]],
         *,
         use_tools: bool = True,
     ) -> Any:
-        kwargs = self.build_request_kwargs(messages, use_tools=use_tools)
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.4,
+        }
+        if self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}:
+            kwargs["reasoning_effort"] = self.reasoning_effort
+        if use_tools:
+            kwargs["tools"] = AGENT_TOOLS
+            kwargs["tool_choice"] = "auto"
+
         response = await self.client.chat.completions.create(**kwargs)
         return response.choices[0].message

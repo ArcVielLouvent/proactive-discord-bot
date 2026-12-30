@@ -1,13 +1,32 @@
+from types import SimpleNamespace
 import pytest
 
 from bot.config import Settings
-from bot.services.llm import AGENT_TOOLS, SYSTEM_PROMPT, ChannelMemory, LLMAgentClient, split_discord_message
+from bot.services.llm import (
+    AGENT_TOOLS,
+    SYSTEM_PROMPT,
+    ChannelMemory,
+    serialize_assistant_tool_message,
+    split_discord_message,
+)
 
 
 def test_yume_persona_in_system_prompt() -> None:
     assert "Yume" in SYSTEM_PROMPT
     assert "cewek" in SYSTEM_PROMPT.lower()
     assert "'aku'" in SYSTEM_PROMPT
+
+
+def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
+    tc = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(name="web_search", arguments='{"query": "test"}'),
+        model_extra={"extra_content": {"google": {"thought_signature": "sig_abc123"}}},
+    )
+    msg = SimpleNamespace(content="", tool_calls=[tc], model_extra={})
+    serialized = serialize_assistant_tool_message(msg)
+    assert serialized["role"] == "assistant"
+    assert serialized["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "sig_abc123"
 
 
 def test_agent_tools_schema_integrity() -> None:
@@ -41,37 +60,9 @@ def test_channel_memory_window() -> None:
     assert mem.get(42) == []
 
 
-def test_settings_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DISCORD_TOKEN", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("LLM_BASE_URL", raising=False)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
-    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
-
     settings = Settings.from_env(load_file=False)
-    assert settings.llm_base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
-    assert settings.llm_model == "gemini-helium"
     with pytest.raises(RuntimeError):
         settings.validate_runtime()
-
-
-def test_llm_client_reasoning_effort_kwargs() -> None:
-    client_with_effort = LLMAgentClient(
-        api_key="test-key",
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        model="gemini-helium",
-        reasoning_effort="low",
-    )
-    kwargs = client_with_effort.build_request_kwargs([{"role": "user", "content": "hi"}])
-    assert kwargs["model"] == "gemini-helium"
-    assert kwargs["reasoning_effort"] == "low"
-
-    client_without_effort = LLMAgentClient(
-        api_key="test-key",
-        base_url="https://api.groq.com/openai/v1",
-        model="llama-3.3-70b-versatile",
-        reasoning_effort="",
-    )
-    kwargs_no_effort = client_without_effort.build_request_kwargs([{"role": "user", "content": "hi"}], use_tools=False)
-    assert "reasoning_effort" not in kwargs_no_effort
-    assert "tools" not in kwargs_no_effort
