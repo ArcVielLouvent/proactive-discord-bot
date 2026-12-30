@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -18,7 +19,7 @@ from bot.services.llm import (
     serialize_assistant_tool_message,
     split_discord_message,
 )
-from bot.services.media import fetch_image
+from bot.services.media import fetch_image, render_study_card_png
 from bot.services.web_search import format_image_results, format_search_results
 from bot.ui.confirm_view import ConfirmActionView
 from bot.ui.music_view import TrackDisambiguationView
@@ -48,7 +49,7 @@ def _matches_name_call(content: str, bot_name: str) -> bool:
 
 
 class AgentCog(commands.Cog):
-    """Yume's LLM tool-calling orchestrator for Skills, Docs, Images, Proactive Chat, Search, Music & Server Mgmt."""
+    """Yume's LLM tool-calling orchestrator for Skills, Learning, Docs, Images, Proactive Chat, Music & Server Mgmt."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -337,6 +338,10 @@ class AgentCog(commands.Cog):
         mod_cog: ModerationCog | None = self.bot.get_cog("ModerationCog")  # type: ignore[assignment]
         proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
 
+        # Collect visual study/Kanji cards generated during the turn to attach alongside the final lesson text
+        pending_files: list[discord.File] = []
+        pending_embeds: list[discord.Embed] = []
+
         for _ in range(self.bot.settings.max_tool_iterations):
             assistant_msg = await self.bot.llm.complete(messages, use_tools=True)
 
@@ -346,7 +351,13 @@ class AgentCog(commands.Cog):
                     final_text = f"{proactive_prefix}\n\n{final_text}"
                 self.bot.memory.add(channel_id, "user", user_text)
                 self.bot.memory.add(channel_id, "assistant", final_text)
-                await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
+                await self._send_reply(
+                    channel=channel,
+                    reply_to=reply_to,
+                    content=final_text,
+                    files=pending_files or None,
+                    embeds=pending_embeds or None,
+                )
                 if proactive_cog is not None:
                     proactive_cog.notify_direct_bot_reply(channel_id, final_text)
                 return
@@ -440,6 +451,49 @@ class AgentCog(commands.Cog):
                     if proactive_cog is not None:
                         proactive_cog.notify_direct_bot_reply(channel_id, reply_text)
                     return
+
+                elif fn_name == "create_study_card":
+                    if len(pending_files) >= 4:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": "Batas 4 kartu belajar per pesan tercapai. Lanjutkan menulis materi & latihan.",
+                            }
+                        )
+                    else:
+                        card_png = await asyncio.to_thread(
+                            render_study_card_png,
+                            card_type=str(args.get("card_type", "character")),
+                            title=str(args.get("title", "Kartu Belajar")),
+                            character=str(args.get("character", "")),
+                            meaning=str(args.get("meaning", "")),
+                            readings=args.get("readings"),
+                            strokes=str(args.get("strokes", "")),
+                            examples=args.get("examples"),
+                            points=args.get("points"),
+                            tip=str(args.get("tip", "")),
+                        )
+                        card_idx = len(pending_files) + 1
+                        fname = f"study_card_{card_idx}.png"
+                        pending_files.append(discord.File(fp=io.BytesIO(card_png), filename=fname))
+                        embed = discord.Embed(
+                            title=str(args.get("title", "Kartu Belajar"))[:200],
+                            color=discord.Color.from_rgb(56, 189, 248),
+                        )
+                        embed.set_image(url=f"attachment://{fname}")
+                        pending_embeds.append(embed)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": (
+                                    f"Kartu belajar `{fname}` berhasil dirender dan akan otomatis dilampirkan "
+                                    "bersama balasan teks akhirmu. Sekarang lanjutkan menyusun penjelasan "
+                                    "terstruktur dan 2-3 soal mini latihan."
+                                ),
+                            }
+                        )
 
                 elif fn_name == "read_webpage":
                     try:
@@ -552,6 +606,7 @@ class AgentCog(commands.Cog):
 
                 elif fn_name in {
                     "create_channel",
+                    "edit_channel",
                     "delete_channel",
                     "moderate_member",
                     "purge_messages",
@@ -573,6 +628,18 @@ class AgentCog(commands.Cog):
                             channel_type=str(args.get("channel_type", "text")),
                             category_name=str(args.get("category_name", "")),
                             topic=str(args.get("topic", "")),
+                            source_channel=channel,
+                        )
+                    elif fn_name == "edit_channel":
+                        text, view = mod_cog.prepare_edit_channel(
+                            guild=guild,
+                            actor=author,
+                            channel_name_or_id=str(args.get("channel_name_or_id", "")),
+                            new_name=str(args.get("new_name", "")),
+                            topic=args.get("topic"),
+                            category_name=args.get("category_name"),
+                            slowmode_delay=args.get("slowmode_delay"),
+                            source_channel=channel,
                         )
                     elif fn_name == "delete_channel":
                         text, view = mod_cog.prepare_delete_channel(
@@ -623,7 +690,13 @@ class AgentCog(commands.Cog):
         final_text = (final_msg.content or "Selesai aku proses ya!").strip()
         self.bot.memory.add(channel_id, "user", user_text)
         self.bot.memory.add(channel_id, "assistant", final_text)
-        await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
+        await self._send_reply(
+            channel=channel,
+            reply_to=reply_to,
+            content=final_text,
+            files=pending_files or None,
+            embeds=pending_embeds or None,
+        )
         if proactive_cog is not None:
             proactive_cog.notify_direct_bot_reply(channel_id, final_text)
 
@@ -661,8 +734,8 @@ class AgentCog(commands.Cog):
         if not user_text:
             await message.reply(
                 f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa minta aku putar musik, "
-                "cari/tampilkan gambar dari web, bikinin dokumen berdesain + gambar (.pdf/.docx/.xlsx/.pptx), "
-                "rangkum chat, atau pakai skill dari GitHub (`/skills list`)."
+                "cari/tampilkan gambar dari web, belajar terstruktur (termasuk Bahasa Jepang & kartu Kanji), "
+                "bikinin dokumen berdesain (.pdf/.docx/.xlsx/.pptx), atau kelola server (`/skills list`)."
             )
             return
 
@@ -705,7 +778,7 @@ class AgentCog(commands.Cog):
 
     @app_commands.command(
         name="ask",
-        description="Ngobrol atau minta bantuan Yume (skills, gambar web, dokumen, musik, kelola server).",
+        description="Ngobrol atau minta bantuan Yume (belajar, gambar web, skills, dokumen, musik, kelola server).",
     )
     @app_commands.describe(prompt="Permintaan kamu untuk Yume dalam bahasa alami")
     async def slash_ask(self, interaction: discord.Interaction, prompt: str) -> None:

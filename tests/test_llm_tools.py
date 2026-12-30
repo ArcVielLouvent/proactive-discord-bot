@@ -38,7 +38,7 @@ def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
 
 
 def test_agent_tools_schema_integrity() -> None:
-    assert len(AGENT_TOOLS) == 18
+    assert len(AGENT_TOOLS) == 20
     names = set()
     for tool in AGENT_TOOLS:
         assert tool["type"] == "function"
@@ -55,6 +55,8 @@ def test_agent_tools_schema_integrity() -> None:
         "sync_skills",
         "search_images",
         "display_web_images",
+        "create_study_card",
+        "edit_channel",
     }.issubset(names)
 
 
