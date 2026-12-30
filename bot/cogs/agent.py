@@ -30,13 +30,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _strip_bot_mentions(content: str, bot_id: int | None, role_ids: list[int] | None = None) -> str:
+def _strip_bot_mention(content: str, bot_id: int | None, bot_name: str = "Yume") -> str:
     cleaned = content or ""
     if bot_id:
         cleaned = re.sub(rf"<@!?{bot_id}>", "", cleaned)
-    for rid in role_ids or []:
-        cleaned = re.sub(rf"<@&{rid}>", "", cleaned)
+    if bot_name:
+        cleaned = re.sub(rf"^\s*@?{re.escape(bot_name)}(?:[,:\s]+|$)", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
+
+
+def _matches_name_call(content: str, bot_name: str) -> bool:
+    if not content or not bot_name:
+        return False
+    return bool(re.match(rf"^\s*@?{re.escape(bot_name)}(?:[,:\s]+|$)", content, flags=re.IGNORECASE))
 
 
 class AgentCog(commands.Cog):
@@ -166,7 +172,6 @@ class AgentCog(commands.Cog):
                 await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
                 return
 
-            # Preserve extra_content (e.g., Gemini 3/4 thought_signature) for multi-turn tool calls
             messages.append(serialize_assistant_tool_message(assistant_msg))
 
             for tc in assistant_msg.tool_calls:
@@ -398,34 +403,28 @@ class AgentCog(commands.Cog):
         ):
             return
 
-        is_user_mentioned = self.bot.user in message.mentions
-        managed_role_ids: list[int] = []
-        if message.guild and message.guild.me:
-            managed_role_ids = [
-                role.id
-                for role in message.guild.me.roles
-                if role.is_bot_managed() and role in message.role_mentions
-            ]
-        is_role_mentioned = bool(managed_role_ids)
-
+        bot_name = self.bot.settings.bot_name
+        is_mentioned = self.bot.user in message.mentions
         is_reply_to_bot = (
             message.reference is not None
             and isinstance(message.reference.resolved, discord.Message)
             and message.reference.resolved.author.id == self.bot.user.id
         )
+        is_called_by_name = _matches_name_call(message.content, bot_name)
 
-        if not (is_user_mentioned or is_role_mentioned or is_reply_to_bot):
+        if not (is_mentioned or is_reply_to_bot or is_called_by_name):
             return
 
-        user_text = _strip_bot_mentions(message.content, self.bot.user.id, managed_role_ids)
+        user_text = _strip_bot_mention(message.content, self.bot.user.id, bot_name)
         if not user_text:
             await message.reply(
-                "Hai! Aku Yume ✨ Ada yang bisa aku bantu? Kamu bisa minta aku putar musik, "
+                f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa minta aku putar musik, "
                 "cari info web, bikinin dokumen (.docx/.xlsx/.pptx/.pdf), rangkum chat, "
                 "atau pakai skill dari GitHub (`/skills list`)."
             )
             return
 
+        logger.info("Agent dipicu oleh %s di #%s: %s", message.author, getattr(message.channel, "name", "dm"), user_text[:100])
         try:
             async with message.channel.typing():
                 await self.run_agent(
@@ -456,23 +455,6 @@ class AgentCog(commands.Cog):
         except Exception as exc:
             logger.exception("Error pada !ask")
             await ctx.reply(f"Maaf ya, ada kendala: `{exc}`")
-
-    @commands.command(name="sync")
-    @commands.has_guild_permissions(manage_guild=True)
-    async def prefix_sync(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
-            return
-        try:
-            self.bot.tree.copy_global_to(guild=ctx.guild)
-            synced = await self.bot.tree.sync(guild=ctx.guild)
-            await ctx.reply(f"Sip! **{len(synced)} slash command** sudah disinkronkan instan ke server ini.")
-        except discord.Forbidden:
-            await ctx.reply(
-                "Gagal sync slash command (`403 Forbidden`). Pastikan saat mengundang Yume di OAuth2 URL Generator, "
-                "kamu sudah mencentang scope **`bot`** DAN **`applications.commands`**."
-            )
-        except Exception as exc:
-            await ctx.reply(f"Gagal sync slash command: `{exc}`")
 
     @app_commands.command(
         name="ask",

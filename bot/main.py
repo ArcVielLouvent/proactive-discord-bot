@@ -34,7 +34,7 @@ class ProactiveBot(commands.Bot):
 
         super().__init__(command_prefix=settings.command_prefix, intents=intents)
         self.settings = settings
-        self._guilds_synced = False
+        self._guild_synced = False
         self.llm = LLMAgentClient(
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
@@ -57,16 +57,22 @@ class ProactiveBot(commands.Bot):
     async def _sync_guild_commands(self, guild: discord.Guild) -> None:
         try:
             self.tree.copy_global_to(guild=guild)
-            synced = await self.tree.sync(guild=guild)
-            logger.info("Slash commands tersinkronisasi instan ke server %s: %d perintah", guild.name, len(synced))
-        except discord.Forbidden:
-            logger.warning(
-                "Gagal sync slash commands ke server %s (403 Forbidden). "
-                "Undang ulang bot dengan mencentang scope 'bot' DAN 'applications.commands'.",
+            synced_guild = await self.tree.sync(guild=guild)
+            logger.info(
+                "Slash commands guild '%s' (%s) aktif instan: %d perintah",
                 guild.name,
+                guild.id,
+                len(synced_guild),
+            )
+        except discord.Forbidden:
+            logger.error(
+                "Gagal sync slash commands di server '%s' (%s): Missing Access (403). "
+                "Undang ulang bot via OAuth2 dengan scope 'bot' DAN 'applications.commands' dicentang!",
+                guild.name,
+                guild.id,
             )
         except Exception as exc:
-            logger.warning("Gagal sync slash commands ke server %s: %s", guild.name, exc)
+            logger.warning("Gagal sync slash commands untuk server '%s': %s", guild.name, exc)
 
     async def setup_hook(self) -> None:
         for ext in COGS:
@@ -87,26 +93,27 @@ class ProactiveBot(commands.Bot):
         if music_cog is not None:
             music_cog.start_lavalink_background()  # type: ignore[attr-defined]
 
-    async def on_guild_join(self, guild: discord.Guild) -> None:
-        await self._sync_guild_commands(guild)
-
     async def on_ready(self) -> None:
         activity = discord.Activity(
             type=discord.ActivityType.listening,
             name="musik & jaga server | /ask",
         )
         await self.change_presence(status=discord.Status.online, activity=activity)
-        if not self._guilds_synced:
-            self._guilds_synced = True
-            for guild in self.guilds:
-                await self._sync_guild_commands(guild)
         if self.user:
             logger.info(
-                "Yume aktif sebagai %s (ID: %s) di %d server",
+                "%s aktif sebagai %s (ID: %s) di %d server",
+                self.settings.bot_name,
                 self.user,
                 self.user.id,
                 len(self.guilds),
             )
+        if not self._guild_synced:
+            self._guild_synced = True
+            for guild in self.guilds:
+                await self._sync_guild_commands(guild)
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await self._sync_guild_commands(guild)
 
 
 def main() -> None:
