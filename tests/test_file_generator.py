@@ -1,15 +1,18 @@
 import io
-from pathlib import Path
+from PIL import Image
 from docx import Document
 from openpyxl import load_workbook
 from pptx import Presentation
 
 from bot.services.file_generator import create_file, sanitize_filename
-from bot.services.visual_assets import (
-    AssetWorkspace,
-    create_banner_illustration,
-    create_chart_asset,
-)
+from bot.services.media import FetchedImage, normalize_image_bytes, render_chart_png
+
+
+def _sample_fetched_image(url: str = "https://example.com/hero.png") -> FetchedImage:
+    raw_buf = io.BytesIO()
+    Image.new("RGB", (320, 180), (37, 99, 235)).save(raw_buf, format="PNG")
+    data, mime, w, h = normalize_image_bytes(raw_buf.getvalue())
+    return FetchedImage(url=url, data=data, mime_type=mime, width=w, height=h)
 
 
 def test_sanitize_filename_blocks_traversal_and_bad_ext() -> None:
@@ -22,7 +25,23 @@ def test_sanitize_filename_blocks_traversal_and_bad_ext() -> None:
     assert sanitize_filename("") == "dokumen.md"
 
 
-def test_generate_markdown_text_and_self_contained_html(tmp_path: Path) -> None:
+def test_render_chart_png_all_types() -> None:
+    for chart_type in ("bar", "horizontal_bar", "pie", "line"):
+        png = render_chart_png(
+            {
+                "type": chart_type,
+                "title": f"Test {chart_type}",
+                "labels": ["Q1", "Q2", "Q3"],
+                "values": [12, 28, 41],
+                "unit": "%",
+            }
+        )
+        assert png.startswith(b"\x89PNG")
+        with Image.open(io.BytesIO(png)) as img:
+            assert img.size == (800, 460)
+
+
+def test_generate_markdown_text_and_html() -> None:
     md = create_file("catatan.md", "# Halo\n- Poin 1")
     assert md.filename == "catatan.md"
     assert md.content_bytes.decode("utf-8").startswith("# Halo")
@@ -31,17 +50,19 @@ def test_generate_markdown_text_and_self_contained_html(tmp_path: Path) -> None:
     assert txt.filename == "notes.txt"
     assert txt.content_bytes == b"Isi teks biasa"
 
-    ws = AssetWorkspace(tmp_path)
-    banner = create_banner_illustration(ws, filename="hero.png", title="Yume Hero")
+    img = _sample_fetched_image()
     html = create_file(
         "landing.html",
-        html=f'<h1>Halo Yume</h1><img src="{banner.asset_ref}" />',
+        "# Halo Yume\n\nParagraf utama.",
         title="Yume Page",
-        workspace=ws,
+        theme="emerald",
+        images=[{"url": img.url, "caption": "Ilustrasi Cover", "placement": "cover"}],
+        image_map={img.url: img},
     )
     decoded_html = html.content_bytes.decode("utf-8")
     assert "<!DOCTYPE html>" in decoded_html
     assert "data:image/png;base64," in decoded_html
+    assert html.embedded_images == 1
 
 
 def test_generate_csv_structured_and_raw() -> None:
@@ -58,54 +79,41 @@ def test_generate_csv_structured_and_raw() -> None:
     assert "a,b" in raw.content_bytes.decode("utf-8-sig")
 
 
-def test_generate_styled_pdf_with_visual_assets_and_custom_html(tmp_path: Path) -> None:
-    ws = AssetWorkspace(tmp_path)
-    chart = create_chart_asset(
-        ws,
-        filename="growth.png",
-        chart_type="bar",
-        title="Pertumbuhan Pengguna",
-        labels=["Q1", "Q2", "Q3"],
-        datasets=[{"label": "Users", "values": [120, 260, 410]}],
-        theme_name="modern_navy",
+def test_generate_pdf_designed_with_image_and_chart() -> None:
+    img = _sample_fetched_image()
+    content = (
+        "# Ringkasan Rapat — 2026\n\n"
+        "> Catatan penting dalam callout box dengan *teks miring* dan **teks tebal**.\n\n"
+        "## Poin Utama\n"
+        "- Menjalankan bot dengan **Lavalink v4** dan “LavaSrc”\n\n"
+        "| Modul | Skor |\n"
+        "| :--- | :--- |\n"
+        "| PDF | 98 |\n"
     )
-    assert ws.resolve(chart.asset_ref) is not None
-    assert ws.resolve("../../etc/passwd") is None
-
-    # 1. Editorial Markdown -> Styled HTML -> PDF with chart
-    md_pdf = create_file(
-        "laporan.pdf",
-        content="# Ringkasan\n\n> Insight penting dengan *italic* dan **bold**.\n\n| Q | Users |\n|---|---|\n| Q1 | 120 |",
-        title="Laporan Kinerja 2026",
-        subtitle="Analisis Kuartalan",
-        theme="emerald_exec",
-        images=[{"src": chart.asset_ref, "caption": "Grafik Pertumbuhan"}],
-        workspace=ws,
+    pdf_file = create_file(
+        "ringkasan.pdf",
+        content,
+        title="Laporan Server Discord",
+        subtitle="Edisi Visual & Analitik",
+        theme="ocean",
+        images=[{"url": img.url, "caption": "Cover Visual", "placement": "cover"}],
+        charts=[{"type": "bar", "title": "Metrik Adopsi", "labels": ["Jan", "Feb"], "values": [40, 85]}],
+        image_map={img.url: img},
     )
-    assert md_pdf.filename == "laporan.pdf"
-    assert md_pdf.content_bytes.startswith(b"%PDF-")
-    assert len(md_pdf.content_bytes) > 1000
-
-    # 2. Custom HTML+CSS+SVG+Embedded Image -> PDF
-    custom_pdf = create_file(
-        "desain_kustom.pdf",
-        html=(
-            "<html><head><style>body{font-family:sans-serif;}</style></head>"
-            f"<body><h1>Custom Report</h1><img src='{chart.asset_ref}' /></body></html>"
-        ),
-        workspace=ws,
-    )
-    assert custom_pdf.content_bytes.startswith(b"%PDF-")
+    assert pdf_file.filename == "ringkasan.pdf"
+    assert pdf_file.content_bytes.startswith(b"%PDF-")
+    assert pdf_file.embedded_images == 1
+    assert pdf_file.embedded_charts == 1
 
 
-def test_generate_styled_docx_with_banner_table_callout_and_image(tmp_path: Path) -> None:
-    ws = AssetWorkspace(tmp_path)
-    banner = create_banner_illustration(ws, filename="cover.png", title="Proposal Yume", subtitle="2026")
+def test_generate_docx_with_banner_callout_table_image_and_chart() -> None:
+    img = _sample_fetched_image()
     md_content = (
         "# Ringkasan Proyek\n\n"
-        "> Highlight utama untuk stakeholder.\n\n"
-        "Ini adalah **proposal resmi** dengan *penekanan*.\n\n"
-        f"![Visual Utama]({banner.asset_ref})\n\n"
+        "Ini adalah **proposal resmi** dengan *penekanan* untuk bot Yume.\n\n"
+        "> Highlight penting dalam kotak callout.\n\n"
+        "- Fitur musik multi-platform\n"
+        "- Sistem skill GitHub\n\n"
         "| Modul | Status |\n"
         "| :--- | :--- |\n"
         "| Skills | Aktif |\n"
@@ -115,29 +123,31 @@ def test_generate_styled_docx_with_banner_table_callout_and_image(tmp_path: Path
         "proposal.docx",
         md_content,
         title="Proposal Yume",
-        subtitle="Bot Proaktif Berbasis Skill",
-        author="Tim Yume",
-        theme="pastel_yume",
-        workspace=ws,
+        subtitle="Dokumen Desain Terintegrasi",
+        theme="editorial",
+        images=[{"url": img.url, "caption": "Banner Proyek"}],
+        charts=[{"type": "pie", "title": "Distribusi Tugas", "labels": ["AI", "Docs"], "values": [60, 40]}],
+        image_map={img.url: img},
     )
     assert docx_file.filename == "proposal.docx"
     assert docx_file.content_bytes.startswith(b"PK\x03\x04")
+    assert docx_file.embedded_images == 1
+    assert docx_file.embedded_charts == 1
 
     parsed = Document(io.BytesIO(docx_file.content_bytes))
     assert len(parsed.tables) >= 3  # banner + callout + data table
-    assert len(parsed.inline_shapes) == 1
+    assert len(parsed.inline_shapes) == 2  # 1 image + 1 chart
 
 
-def test_generate_xlsx_multisheet_formulas_and_native_chart() -> None:
+def test_generate_xlsx_multisheet_formulas_and_chart() -> None:
     xlsx_file = create_file(
         "anggaran.xlsx",
-        theme="emerald_exec",
+        theme="emerald",
         sheets=[
             {
                 "name": "Budget",
                 "headers": ["Item", "Biaya"],
                 "rows": [["Server GCP", "0"], ["Domain", "150000"], ["Total", "=SUM(B2:B3)"]],
-                "charts": [{"type": "bar", "title": "Alokasi Biaya", "value_col": 2}],
             },
             {
                 "name": "Notes",
@@ -145,54 +155,45 @@ def test_generate_xlsx_multisheet_formulas_and_native_chart() -> None:
                 "rows": [["Always Free e2-micro"]],
             },
         ],
+        charts=[{"type": "bar", "title": "Perbandingan Biaya", "labels": ["GCP", "Domain"], "values": [0, 150000]}],
     )
     assert xlsx_file.filename == "anggaran.xlsx"
     assert xlsx_file.content_bytes.startswith(b"PK\x03\x04")
+    assert xlsx_file.embedded_charts == 1
 
     wb = load_workbook(io.BytesIO(xlsx_file.content_bytes), data_only=False)
-    assert wb.sheetnames == ["Budget", "Notes"]
+    assert wb.sheetnames == ["Budget", "Notes", "Charts"]
     ws = wb["Budget"]
     assert ws["B3"].value == 150000
     assert ws["B4"].value == "=SUM(B2:B3)"
-    assert len(ws._charts) == 1
 
 
-def test_generate_pptx_with_cover_cards_and_split_image(tmp_path: Path) -> None:
-    ws = AssetWorkspace(tmp_path)
-    chart = create_chart_asset(
-        ws,
-        filename="pie.png",
-        chart_type="donut",
-        title="Distribusi Fitur",
-        labels=["Docs", "Music", "Mod"],
-        datasets=[{"label": "Share", "values": [50, 30, 20]}],
-    )
+def test_generate_pptx_themed_with_image_stats_and_chart() -> None:
+    img = _sample_fetched_image()
     pptx_file = create_file(
         "deck.pptx",
         title="Presentasi Yume",
-        subtitle="AI Agent Discord",
-        theme="editorial_warm",
-        cover_image=chart.asset_ref,
+        subtitle="Arsitektur Modern",
+        theme="midnight",
+        images=[{"url": img.url, "caption": "Cover"}],
+        charts=[{"type": "line", "title": "Pertumbuhan", "labels": ["W1", "W2"], "values": [10, 45]}],
         slides=[
             {
-                "title": "Metrik Utama",
-                "cards": [
-                    {"value": "34+", "title": "Agent Skills", "desc": "Langsung dari GitHub publik"},
-                    {"value": "8", "title": "Format Dokumen", "desc": "PDF, DOCX, PPTX, XLSX, HTML"},
-                ],
+                "title": "Latar Belakang",
+                "bullets": ["Bot proaktif", "Skill-driven"],
+                "stats": [{"label": "Skills", "value": "34+"}, {"label": "Format", "value": "8"}],
+                "image_url": img.url,
                 "notes": "Jelaskan 30 detik",
             },
-            {
-                "title": "Distribusi Penggunaan",
-                "bullets": ["Dokumen berdesain visual", "Musik multi-platform", "Moderasi aman RBAC"],
-                "image": chart.asset_ref,
-            },
+            {"title": "Arsitektur", "layout": "section"},
         ],
-        workspace=ws,
+        image_map={img.url: img},
     )
     assert pptx_file.filename == "deck.pptx"
     assert pptx_file.content_bytes.startswith(b"PK\x03\x04")
+    assert pptx_file.embedded_images == 2  # cover + slide 1
+    assert pptx_file.embedded_charts == 1
 
     prs = Presentation(io.BytesIO(pptx_file.content_bytes))
-    assert len(prs.slides) == 3
+    assert len(prs.slides) == 4  # cover + 2 content/section + 1 chart slide
     assert prs.slides[1].notes_slide.notes_text_frame.text == "Jelaskan 30 detik"

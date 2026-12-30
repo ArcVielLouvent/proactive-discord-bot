@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import logging
@@ -12,19 +11,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file
+from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file_async
 from bot.services.llm import (
     build_system_prompt,
     serialize_assistant_tool_message,
     split_discord_message,
 )
-from bot.services.visual_assets import (
-    AssetWorkspace,
-    create_banner_illustration,
-    create_chart_asset,
-    search_and_download_images,
-)
-from bot.services.web_search import format_search_results
+from bot.services.web_search import format_image_results, format_search_results
 from bot.ui.confirm_view import ConfirmActionView
 from bot.ui.music_view import TrackDisambiguationView
 
@@ -35,14 +28,6 @@ if TYPE_CHECKING:
     from bot.main import ProactiveBot
 
 logger = logging.getLogger(__name__)
-
-_EXT_TO_SKILL = {
-    ".pdf": "pdf",
-    ".docx": "docx",
-    ".pptx": "pptx",
-    ".xlsx": "xlsx",
-    ".html": "frontend-design",
-}
 
 
 def _strip_bot_mention(content: str, bot_id: int | None, bot_name: str = "Yume") -> str:
@@ -61,7 +46,7 @@ def _matches_name_call(content: str, bot_name: str) -> bool:
 
 
 class AgentCog(commands.Cog):
-    """Yume's LLM tool-calling orchestrator for Skills, Visual Docs, Q&A, Search, Music NLP, and Server Mgmt."""
+    """Yume's LLM tool-calling orchestrator for Skills, Designed Docs, Q&A, Search, Music NLP, and Server Mgmt."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -147,14 +132,12 @@ class AgentCog(commands.Cog):
         else:
             target_name = f"{raw_name}{ext}"
 
-        generated = await asyncio.to_thread(
-            create_file,
+        generated = await create_file_async(
             target_name,
             summary_text,
             title="Ringkasan Diskusi Channel",
-            subtitle=f"Dirangkum dari {len(lines)} pesan terakhir",
-            author=f"Notulen otomatis oleh {self.bot.settings.bot_name}",
-            theme="modern_navy",
+            subtitle=f"Rangkuman otomatis dari {len(lines)} pesan terakhir",
+            theme="ocean",
         )
         dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
         return (
@@ -174,7 +157,17 @@ class AgentCog(commands.Cog):
     ) -> None:
         channel_id = getattr(channel, "id", 0)
         history = self.bot.memory.get(channel_id)
-        system_prompt = build_system_prompt(self.bot.skills.build_catalog_prompt())
+
+        # Auto-detect & preload relevant GitHub skills so the LLM always applies them
+        active_skills: list[str] = self.bot.skills.detect_relevant_skills(user_text, max_skills=2)
+        preloaded_prompt = self.bot.skills.build_preloaded_skills_prompt(active_skills) if active_skills else ""
+        if active_skills:
+            logger.info("Skill dimuat otomatis untuk permintaan ini: %s", ", ".join(active_skills))
+
+        system_prompt = build_system_prompt(
+            skill_catalog=self.bot.skills.build_catalog_prompt(),
+            preloaded_skills=preloaded_prompt,
+        )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         messages.extend(history)
@@ -183,340 +176,252 @@ class AgentCog(commands.Cog):
         music_cog: MusicCog | None = self.bot.get_cog("MusicCog")  # type: ignore[assignment]
         mod_cog: ModerationCog | None = self.bot.get_cog("ModerationCog")  # type: ignore[assignment]
 
-        workspace = AssetWorkspace()
-        loaded_skills: list[str] = []
-        auto_guided_once = False
+        for _ in range(self.bot.settings.max_tool_iterations):
+            assistant_msg = await self.bot.llm.complete(messages, use_tools=True)
 
-        try:
-            for iteration in range(self.bot.settings.max_tool_iterations):
-                assistant_msg = await self.bot.llm.complete(messages, use_tools=True)
+            if not assistant_msg.tool_calls:
+                final_text = (assistant_msg.content or "Maaf ya, aku belum nemu respons yang pas.").strip()
+                if proactive_prefix:
+                    final_text = f"{proactive_prefix}\n\n{final_text}"
+                self.bot.memory.add(channel_id, "user", user_text)
+                self.bot.memory.add(channel_id, "assistant", final_text)
+                await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
+                return
 
-                if not assistant_msg.tool_calls:
-                    final_text = (assistant_msg.content or "Maaf ya, aku belum nemu respons yang pas.").strip()
-                    if proactive_prefix:
-                        final_text = f"{proactive_prefix}\n\n{final_text}"
+            messages.append(serialize_assistant_tool_message(assistant_msg))
+
+            for tc in assistant_msg.tool_calls:
+                fn_name = tc.function.name
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+
+                if fn_name == "list_skills":
+                    matched = self.bot.skills.list_skills(str(args.get("query", "")))
+                    if not matched:
+                        tool_out = "Tidak ada skill yang cocok."
+                    else:
+                        tool_out = "\n".join(
+                            f"- {sk.skill_id} [{sk.source_repo}]: {sk.description}" for sk in matched
+                        )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "load_skill":
+                    skill_name = str(args.get("skill_name", ""))
+                    if skill_name and skill_name not in active_skills and self.bot.skills.get_skill(skill_name):
+                        active_skills.append(skill_name)
+                    skill_text = self.bot.skills.load_skill_instructions(skill_name)
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": skill_text})
+
+                elif fn_name == "read_skill_resource":
+                    resource_text = self.bot.skills.read_skill_resource(
+                        str(args.get("skill_name", "")),
+                        str(args.get("relative_path", "")),
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": resource_text})
+
+                elif fn_name == "sync_skills":
+                    if guild and isinstance(author, discord.Member) and not author.guild_permissions.manage_guild:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": "Ditolak: hanya admin dengan izin Manage Server yang bisa sync skill.",
+                            }
+                        )
+                    else:
+                        sync_res = await self.bot.skills.sync(force=True)
+                        summary = ", ".join(f"{repo}={status}" for repo, status in sync_res.items())
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": f"Sync selesai ({self.bot.skills.count} skill aktif): {summary}",
+                            }
+                        )
+
+                elif fn_name == "web_search":
+                    results = await self.bot.web_search.search(
+                        args.get("query", ""),
+                        max_results=int(args.get("max_results", 5)),
+                    )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tc.id, "content": format_search_results(results)}
+                    )
+
+                elif fn_name == "search_images":
+                    img_results = await self.bot.web_search.search_images(
+                        args.get("query", ""),
+                        max_results=int(args.get("max_results", 4)),
+                    )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tc.id, "content": format_image_results(img_results)}
+                    )
+
+                elif fn_name == "read_webpage":
+                    try:
+                        page_text = await self.bot.web_search.read_webpage(args.get("url", ""))
+                    except Exception as exc:
+                        page_text = f"Gagal membaca halaman web: {exc}"
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": page_text})
+
+                elif fn_name == "generate_file":
+                    generated = await create_file_async(
+                        filename=str(args.get("filename", "dokumen.pdf")),
+                        content=str(args.get("content", "")),
+                        title=args.get("title"),
+                        subtitle=args.get("subtitle"),
+                        theme=args.get("theme"),
+                        html_content=args.get("html_content"),
+                        headers=args.get("headers"),
+                        rows=args.get("rows"),
+                        sheets=args.get("sheets"),
+                        slides=args.get("slides"),
+                        images=args.get("images"),
+                        charts=args.get("charts"),
+                    )
+                    dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
+
+                    meta_parts: list[str] = []
+                    if active_skills:
+                        meta_parts.append(f"Skill: `{'`, `'.join(active_skills)}`")
+                    if generated.theme:
+                        meta_parts.append(f"Tema: `{generated.theme}`")
+                    if generated.engine:
+                        meta_parts.append(f"Engine: `{generated.engine}`")
+                    if generated.embedded_images > 0:
+                        meta_parts.append(f"Gambar: {generated.embedded_images}")
+                    if generated.embedded_charts > 0:
+                        meta_parts.append(f"Grafik: {generated.embedded_charts}")
+                    meta_line = f"\n*({' | '.join(meta_parts)})*" if meta_parts else ""
+
+                    reply_text = f"Sudah jadi ya! Ini file `{generated.filename}` untukmu:{meta_line}"
                     self.bot.memory.add(channel_id, "user", user_text)
-                    self.bot.memory.add(channel_id, "assistant", final_text)
-                    await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
+                    self.bot.memory.add(channel_id, "assistant", reply_text)
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=reply_text, file=dfile)
                     return
 
-                messages.append(serialize_assistant_tool_message(assistant_msg))
+                elif fn_name == "summarize_channel_history":
+                    text, dfile = await self._summarize_channel(
+                        channel=channel,
+                        limit=int(args.get("limit", 50)),
+                        output_format=str(args.get("output_format", "chat")),
+                        filename=str(args.get("filename", "")),
+                        focus=str(args.get("focus", "")),
+                    )
+                    self.bot.memory.add(channel_id, "user", user_text)
+                    self.bot.memory.add(channel_id, "assistant", text[:1500])
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=text, file=dfile)
+                    return
 
-                for tc in assistant_msg.tool_calls:
-                    fn_name = tc.function.name
-                    try:
-                        args = json.loads(tc.function.arguments or "{}")
-                    except json.JSONDecodeError:
-                        args = {}
-
-                    logger.info("Agent tool call [step %d]: %s", iteration + 1, fn_name)
-
-                    if fn_name == "list_skills":
-                        matched = self.bot.skills.list_skills(str(args.get("query", "")))
-                        tool_out = (
-                            "Tidak ada skill yang cocok."
-                            if not matched
-                            else "\n".join(f"- {sk.skill_id} [{sk.source_repo}]: {sk.description}" for sk in matched)
-                        )
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
-
-                    elif fn_name == "load_skill":
-                        skill_req = str(args.get("skill_name", ""))
-                        sk = self.bot.skills.get_skill(skill_req)
-                        if sk and sk.skill_id not in loaded_skills:
-                            loaded_skills.append(sk.skill_id)
-                        skill_text = self.bot.skills.load_skill_instructions(skill_req)
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": skill_text})
-
-                    elif fn_name == "read_skill_resource":
-                        resource_text = self.bot.skills.read_skill_resource(
-                            str(args.get("skill_name", "")),
-                            str(args.get("relative_path", "")),
-                        )
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": resource_text})
-
-                    elif fn_name == "sync_skills":
-                        if guild and isinstance(author, discord.Member) and not author.guild_permissions.manage_guild:
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": tc.id,
-                                    "content": "Ditolak: hanya admin dengan izin Manage Server yang bisa sync skill.",
-                                }
-                            )
-                        else:
-                            sync_res = await self.bot.skills.sync(force=True)
-                            summary = ", ".join(f"{repo}={status}" for repo, status in sync_res.items())
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": tc.id,
-                                    "content": f"Sync selesai ({self.bot.skills.count} skill aktif): {summary}",
-                                }
-                            )
-
-                    elif fn_name == "search_images":
-                        records = await search_and_download_images(
-                            str(args.get("query", "")),
-                            workspace,
-                            count=int(args.get("count", 2)),
-                        )
-                        if not records:
-                            tool_out = (
-                                "Tidak ada gambar web yang berhasil diunduh untuk query tersebut. "
-                                "Gunakan `create_banner`, `create_chart`, atau inline `<svg>` sebagai visual."
-                            )
-                        else:
-                            tool_out = "Gambar berhasil diunduh ke workspace (siap disematkan via handle):\n" + "\n".join(
-                                f"- `{r.asset_ref}` ({r.width}x{r.height}px) — {r.title}" for r in records
-                            )
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
-
-                    elif fn_name == "create_chart":
-                        try:
-                            rec = await asyncio.to_thread(
-                                create_chart_asset,
-                                workspace,
-                                filename=str(args.get("filename", "chart.png")),
-                                chart_type=str(args.get("chart_type", "bar")),
-                                title=str(args.get("title", "Grafik")),
-                                labels=list(args.get("labels") or []),
-                                datasets=list(args.get("datasets") or []),
-                                theme_name=str(args.get("theme", "modern_navy")),
-                                x_label=str(args.get("x_label", "")),
-                                y_label=str(args.get("y_label", "")),
-                            )
-                            tool_out = (
-                                f"Grafik berhasil dibuat: `{rec.asset_ref}` ({rec.width}x{rec.height}px). "
-                                f"Sematkan dengan `<img src=\"{rec.asset_ref}\">` (PDF/HTML), "
-                                f"`![{rec.title}]({rec.asset_ref})` (DOCX), atau `image: \"{rec.asset_ref}\"` (PPTX)."
-                            )
-                        except Exception as exc:
-                            tool_out = f"Gagal membuat grafik: {exc}"
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
-
-                    elif fn_name == "create_banner":
-                        try:
-                            rec = await asyncio.to_thread(
-                                create_banner_illustration,
-                                workspace,
-                                filename=str(args.get("filename", "cover_banner.png")),
-                                title=str(args.get("title", "Dokumen")),
-                                subtitle=str(args.get("subtitle", "")),
-                                theme_name=str(args.get("theme", "modern_navy")),
-                            )
-                            tool_out = (
-                                f"Banner cover berhasil dibuat: `{rec.asset_ref}` ({rec.width}x{rec.height}px). "
-                                f"Gunakan pada `cover_image: \"{rec.asset_ref}\"` atau `<img src=\"{rec.asset_ref}\">`."
-                            )
-                        except Exception as exc:
-                            tool_out = f"Gagal membuat banner: {exc}"
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
-
-                    elif fn_name == "web_search":
-                        results = await self.bot.web_search.search(
-                            args.get("query", ""),
-                            max_results=int(args.get("max_results", 5)),
-                        )
-                        messages.append(
-                            {"role": "tool", "tool_call_id": tc.id, "content": format_search_results(results)}
-                        )
-
-                    elif fn_name == "read_webpage":
-                        try:
-                            page_text = await self.bot.web_search.read_webpage(args.get("url", ""))
-                        except Exception as exc:
-                            page_text = f"Gagal membaca halaman web: {exc}"
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": page_text})
-
-                    elif fn_name == "generate_file":
-                        target_filename = str(args.get("filename", "dokumen.md"))
-                        ext = Path(target_filename).suffix.lower()
-                        expected_skill = _EXT_TO_SKILL.get(ext)
-
-                        # Hard Skill-First Guardrail: auto-load matching skill once if skipped on rich documents
-                        if (
-                            not auto_guided_once
-                            and expected_skill
-                            and expected_skill not in loaded_skills
-                            and self.bot.skills.get_skill(expected_skill) is not None
-                            and iteration < self.bot.settings.max_tool_iterations - 2
-                        ):
-                            auto_guided_once = True
-                            loaded_skills.append(expected_skill)
-                            skill_guide = self.bot.skills.load_skill_instructions(expected_skill)
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": tc.id,
-                                    "content": (
-                                        f"HOLD: Kamu belum memuat skill `{expected_skill}` sebelum memanggil "
-                                        f"`generate_file`! Skill sudah otomatis dimuat di bawah ini. "
-                                        f"SEKARANG: (1) panggil `search_images` / `create_chart` / `create_banner` "
-                                        f"jika dokumen perlu gambar/grafik agar tampil menarik, lalu (2) panggil ulang "
-                                        f"`generate_file` dengan desain lengkap (untuk PDF sangat disarankan memakai "
-                                        f"parameter `html` HTML5+CSS3+SVG+gambar `asset://...`, jangan teks polos!).\n\n"
-                                        f"{skill_guide}"
-                                    ),
-                                }
-                            )
-                            continue
-
-                        generated = await asyncio.to_thread(
-                            create_file,
-                            filename=target_filename,
-                            content=str(args.get("content", "")),
-                            html=args.get("html"),
-                            title=args.get("title"),
-                            subtitle=args.get("subtitle"),
-                            author=args.get("author"),
-                            theme=str(args.get("theme", "modern_navy")),
-                            cover_image=args.get("cover_image"),
-                            images=args.get("images"),
-                            headers=args.get("headers"),
-                            rows=args.get("rows"),
-                            sheets=args.get("sheets"),
-                            charts=args.get("charts"),
-                            slides=args.get("slides"),
-                            workspace=workspace,
-                        )
-                        dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
-                        meta_parts = []
-                        if loaded_skills:
-                            meta_parts.append("Skill aktif: " + ", ".join(f"`{s}`" for s in loaded_skills))
-                        if workspace.assets:
-                            meta_parts.append(f"Visual tersemat: {len(workspace.assets)} aset")
-                        meta_parts.append(f"Engine: `{generated.engine}`")
-                        meta_line = f"\n*({' | '.join(meta_parts)})*"
-
-                        reply_text = f"Sudah jadi ya! Ini file `{generated.filename}` untukmu:{meta_line}"
-                        self.bot.memory.add(channel_id, "user", user_text)
-                        self.bot.memory.add(channel_id, "assistant", reply_text)
-                        await self._send_reply(channel=channel, reply_to=reply_to, content=reply_text, file=dfile)
-                        return
-
-                    elif fn_name == "summarize_channel_history":
-                        text, dfile = await self._summarize_channel(
+                elif fn_name == "play_music":
+                    if not guild or not isinstance(author, discord.Member) or not music_cog:
+                        await self._send_reply(
                             channel=channel,
-                            limit=int(args.get("limit", 50)),
-                            output_format=str(args.get("output_format", "chat")),
-                            filename=str(args.get("filename", "")),
-                            focus=str(args.get("focus", "")),
+                            reply_to=reply_to,
+                            content="Fitur musik cuma bisa dipakai di dalam server Discord ya.",
                         )
-                        self.bot.memory.add(channel_id, "user", user_text)
-                        self.bot.memory.add(channel_id, "assistant", text[:1500])
-                        await self._send_reply(channel=channel, reply_to=reply_to, content=text, file=dfile)
+                        return
+                    text, view = await music_cog.resolve_and_play(
+                        guild=guild,
+                        requester=author,
+                        query=str(args.get("query", user_text)),
+                        raw_url=args.get("raw_url"),
+                        artist=str(args.get("artist", "")),
+                        track=str(args.get("track", "")),
+                        ambiguous=bool(args.get("ambiguous", False)),
+                        text_channel=channel,
+                    )
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
+                    return
+
+                elif fn_name == "control_music":
+                    if not guild or not music_cog:
+                        await self._send_reply(
+                            channel=channel,
+                            reply_to=reply_to,
+                            content="Fitur musik hanya tersedia di dalam server ya.",
+                        )
+                        return
+                    text = await music_cog.control_playback(guild, str(args.get("action", "now_playing")))
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=text)
+                    return
+
+                elif fn_name in {
+                    "create_channel",
+                    "delete_channel",
+                    "moderate_member",
+                    "purge_messages",
+                    "manage_member_role",
+                }:
+                    if not guild or not isinstance(author, discord.Member) or not mod_cog:
+                        await self._send_reply(
+                            channel=channel,
+                            reply_to=reply_to,
+                            content="Aksi kelola server cuma bisa dijalankan di dalam server ya.",
+                        )
                         return
 
-                    elif fn_name == "play_music":
-                        if not guild or not isinstance(author, discord.Member) or not music_cog:
-                            await self._send_reply(
-                                channel=channel,
-                                reply_to=reply_to,
-                                content="Fitur musik cuma bisa dipakai di dalam server Discord ya.",
-                            )
-                            return
-                        text, view = await music_cog.resolve_and_play(
+                    if fn_name == "create_channel":
+                        text, view = mod_cog.prepare_create_channel(
                             guild=guild,
-                            requester=author,
-                            query=str(args.get("query", user_text)),
-                            raw_url=args.get("raw_url"),
-                            artist=str(args.get("artist", "")),
-                            track=str(args.get("track", "")),
-                            ambiguous=bool(args.get("ambiguous", False)),
-                            text_channel=channel,
+                            actor=author,
+                            name=str(args.get("name", "")),
+                            channel_type=str(args.get("channel_type", "text")),
+                            category_name=str(args.get("category_name", "")),
+                            topic=str(args.get("topic", "")),
                         )
-                        await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
-                        return
-
-                    elif fn_name == "control_music":
-                        if not guild or not music_cog:
-                            await self._send_reply(
-                                channel=channel,
-                                reply_to=reply_to,
-                                content="Fitur musik hanya tersedia di dalam server ya.",
-                            )
-                            return
-                        text = await music_cog.control_playback(guild, str(args.get("action", "now_playing")))
-                        await self._send_reply(channel=channel, reply_to=reply_to, content=text)
-                        return
-
-                    elif fn_name in {
-                        "create_channel",
-                        "delete_channel",
-                        "moderate_member",
-                        "purge_messages",
-                        "manage_member_role",
-                    }:
-                        if not guild or not isinstance(author, discord.Member) or not mod_cog:
-                            await self._send_reply(
-                                channel=channel,
-                                reply_to=reply_to,
-                                content="Aksi kelola server cuma bisa dijalankan di dalam server ya.",
-                            )
-                            return
-
-                        if fn_name == "create_channel":
-                            text, view = mod_cog.prepare_create_channel(
-                                guild=guild,
-                                actor=author,
-                                name=str(args.get("name", "")),
-                                channel_type=str(args.get("channel_type", "text")),
-                                category_name=str(args.get("category_name", "")),
-                                topic=str(args.get("topic", "")),
-                            )
-                        elif fn_name == "delete_channel":
-                            text, view = mod_cog.prepare_delete_channel(
-                                guild=guild,
-                                actor=author,
-                                channel_name_or_id=str(args.get("channel_name_or_id", "")),
-                                reason=str(args.get("reason", "")),
-                            )
-                        elif fn_name == "moderate_member":
-                            text, view = mod_cog.prepare_moderate_member(
-                                guild=guild,
-                                actor=author,
-                                action=str(args.get("action", "timeout")),
-                                member_query=str(args.get("member_query", "")),
-                                duration_minutes=int(args.get("duration_minutes", 10)),
-                                reason=str(args.get("reason", "")),
-                            )
-                        elif fn_name == "purge_messages":
-                            text, view = mod_cog.prepare_purge_messages(
-                                guild=guild,
-                                channel=channel,
-                                actor=author,
-                                count=int(args.get("count", 10)),
-                                reason=str(args.get("reason", "")),
-                            )
-                        else:
-                            text, view = mod_cog.prepare_manage_role(
-                                guild=guild,
-                                actor=author,
-                                action=str(args.get("action", "add")),
-                                member_query=str(args.get("member_query", "")),
-                                role_name=str(args.get("role_name", "")),
-                            )
-
-                        await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
-                        return
-
-                    elif fn_name == "get_server_overview":
-                        overview = mod_cog.get_server_overview(guild) if (guild and mod_cog) else "Bukan di server."
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": overview})
-
+                    elif fn_name == "delete_channel":
+                        text, view = mod_cog.prepare_delete_channel(
+                            guild=guild,
+                            actor=author,
+                            channel_name_or_id=str(args.get("channel_name_or_id", "")),
+                            reason=str(args.get("reason", "")),
+                        )
+                    elif fn_name == "moderate_member":
+                        text, view = mod_cog.prepare_moderate_member(
+                            guild=guild,
+                            actor=author,
+                            action=str(args.get("action", "timeout")),
+                            member_query=str(args.get("member_query", "")),
+                            duration_minutes=int(args.get("duration_minutes", 10)),
+                            reason=str(args.get("reason", "")),
+                        )
+                    elif fn_name == "purge_messages":
+                        text, view = mod_cog.prepare_purge_messages(
+                            guild=guild,
+                            channel=channel,
+                            actor=author,
+                            count=int(args.get("count", 10)),
+                            reason=str(args.get("reason", "")),
+                        )
                     else:
-                        messages.append(
-                            {"role": "tool", "tool_call_id": tc.id, "content": f"Tool `{fn_name}` tidak dikenal."}
+                        text, view = mod_cog.prepare_manage_role(
+                            guild=guild,
+                            actor=author,
+                            action=str(args.get("action", "add")),
+                            member_query=str(args.get("member_query", "")),
+                            role_name=str(args.get("role_name", "")),
                         )
 
-            final_msg = await self.bot.llm.complete(messages, use_tools=False)
-            final_text = (final_msg.content or "Selesai aku proses ya!").strip()
-            self.bot.memory.add(channel_id, "user", user_text)
-            self.bot.memory.add(channel_id, "assistant", final_text)
-            await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
-        finally:
-            workspace.cleanup()
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
+                    return
+
+                elif fn_name == "get_server_overview":
+                    overview = mod_cog.get_server_overview(guild) if (guild and mod_cog) else "Bukan di server."
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": overview})
+
+                else:
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tc.id, "content": f"Tool `{fn_name}` tidak dikenal."}
+                    )
+
+        final_msg = await self.bot.llm.complete(messages, use_tools=False)
+        final_text = (final_msg.content or "Selesai aku proses ya!").strip()
+        self.bot.memory.add(channel_id, "user", user_text)
+        self.bot.memory.add(channel_id, "assistant", final_text)
+        await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
 
     async def answer_proactively(self, message: discord.Message) -> None:
         async with message.channel.typing():
@@ -560,7 +465,7 @@ class AgentCog(commands.Cog):
         if not user_text:
             await message.reply(
                 f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa minta aku putar musik, "
-                "cari info web, bikinin dokumen berdesain + gambar (.pdf/.docx/.pptx/.xlsx), rangkum chat, "
+                "cari info web, bikinin dokumen berdesain + gambar (.pdf/.docx/.xlsx/.pptx), rangkum chat, "
                 "atau pakai skill dari GitHub (`/skills list`)."
             )
             return

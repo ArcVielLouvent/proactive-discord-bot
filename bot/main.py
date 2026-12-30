@@ -13,8 +13,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
 )
-# Silence noisy fontTools / matplotlib / weasyprint subsetting logs
-for _noisy in ("fontTools", "fontTools.subset", "weasyprint", "matplotlib", "PIL"):
+# Silence verbose font/PDF library INFO logs so container logs stay readable
+for _noisy in ("fontTools", "fontTools.subset", "weasyprint", "PIL"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)

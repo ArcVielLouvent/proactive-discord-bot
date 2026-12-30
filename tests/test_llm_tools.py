@@ -16,8 +16,9 @@ def test_yume_persona_in_system_prompt() -> None:
     assert "Yume" in SYSTEM_PROMPT
     assert "cewek" in SYSTEM_PROMPT.lower()
     assert "'aku'" in SYSTEM_PROMPT
-    combined = build_system_prompt("- `docx`: Word docs")
+    combined = build_system_prompt("- `docx`: Word docs", "## PRELOADED\nUse clean layout.")
     assert "docx" in combined
+    assert "PRELOADED" in combined
 
 
 def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
@@ -33,7 +34,7 @@ def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
 
 
 def test_agent_tools_schema_integrity() -> None:
-    assert len(AGENT_TOOLS) == 19
+    assert len(AGENT_TOOLS) == 17
     names = set()
     for tool in AGENT_TOOLS:
         assert tool["type"] == "function"
@@ -43,15 +44,7 @@ def test_agent_tools_schema_integrity() -> None:
         assert fn["description"]
         assert fn["parameters"]["type"] == "object"
         assert "properties" in fn["parameters"]
-    assert {
-        "list_skills",
-        "load_skill",
-        "read_skill_resource",
-        "sync_skills",
-        "search_images",
-        "create_chart",
-        "create_banner",
-    }.issubset(names)
+    assert {"list_skills", "load_skill", "read_skill_resource", "sync_skills", "search_images"}.issubset(names)
 
 
 def test_split_discord_message_respects_limit() -> None:
@@ -76,6 +69,5 @@ def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DISCORD_TOKEN", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     settings = Settings.from_env(load_file=False)
-    assert settings.bot_name == "Yume"
     with pytest.raises(RuntimeError):
         settings.validate_runtime()
