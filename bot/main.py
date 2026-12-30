@@ -1,0 +1,71 @@
+from __future__ import annotations
+
+import logging
+import discord
+from discord.ext import commands
+
+from bot.config import Settings
+from bot.services.llm import ChannelMemory, LLMAgentClient
+from bot.services.web_search import WebSearchService
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+COGS = (
+    "bot.cogs.music",
+    "bot.cogs.moderation",
+    "bot.cogs.proactive",
+    "bot.cogs.agent",
+)
+
+
+class ProactiveBot(commands.Bot):
+    def __init__(self, settings: Settings) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
+        intents.guilds = True
+        intents.voice_states = True
+
+        super().__init__(command_prefix=settings.command_prefix, intents=intents)
+        self.settings = settings
+        self.llm = LLMAgentClient(
+            api_key=settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+        )
+        self.web_search = WebSearchService(
+            tavily_api_key=settings.tavily_api_key,
+            brave_api_key=settings.brave_api_key,
+        )
+        self.memory = ChannelMemory(max_messages=settings.memory_window_size)
+
+    async def setup_hook(self) -> None:
+        for ext in COGS:
+            await self.load_extension(ext)
+            logger.info("Cog dimuat: %s", ext)
+
+        music_cog = self.get_cog("MusicCog")
+        if music_cog is not None:
+            await music_cog.connect_lavalink()  # type: ignore[attr-defined]
+
+        synced = await self.tree.sync()
+        logger.info("Slash commands tersinkronisasi: %d perintah", len(synced))
+
+    async def on_ready(self) -> None:
+        if self.user:
+            logger.info("Bot aktif sebagai %s (ID: %s) di %d server", self.user, self.user.id, len(self.guilds))
+
+
+def main() -> None:
+    settings = Settings.from_env()
+    settings.validate_runtime()
+    bot = ProactiveBot(settings)
+    bot.run(settings.discord_token)
+
+
+if __name__ == "__main__":
+    main()
