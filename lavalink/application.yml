@@ -21,7 +21,8 @@ plugins:
       - "ytsearch:\"%ISRC%\""
       - "ytsearch:%QUERY%"
     sources:
-      spotify: ${SPOTIFY_ENABLED:false}
+      # Ubah ke true hanya setelah mengisi API token platform terkait di bawah / .env
+      spotify: false
       applemusic: false
       deezer: false
       yandexmusic: false
