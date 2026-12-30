@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import html as html_lib
 import io
 import json
 import logging
@@ -11,14 +13,15 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file_async
+from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file, create_file_async
 from bot.services.llm import (
     build_system_prompt,
     format_llm_error,
     serialize_assistant_tool_message,
     split_discord_message,
 )
-from bot.services.web_search import format_image_results, format_search_results
+from bot.services.media import fetch_image, fetch_images_map
+from bot.services.web_search import ImageResult, format_image_results, format_search_results
 from bot.ui.confirm_view import ConfirmActionView
 from bot.ui.music_view import TrackDisambiguationView
 
@@ -29,6 +32,9 @@ if TYPE_CHECKING:
     from bot.main import ProactiveBot
 
 logger = logging.getLogger(__name__)
+
+_MD_IMAGE_URL_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
+_HTML_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc=["'](https?://[^"']+)["']""", re.IGNORECASE)
 
 
 def _strip_bot_mention(content: str, bot_id: int | None, bot_name: str = "Yume") -> str:
@@ -46,8 +52,25 @@ def _matches_name_call(content: str, bot_name: str) -> bool:
     return bool(re.match(rf"^\s*@?{re.escape(bot_name)}(?:[,:\s]+|$)", content, flags=re.IGNORECASE))
 
 
+def _collect_doc_image_urls(args: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+    for spec in args.get("images") or []:
+        if isinstance(spec, dict) and spec.get("url"):
+            urls.append(html_lib.unescape(str(spec["url"]).strip()))
+    for sl in args.get("slides") or []:
+        if isinstance(sl, dict) and sl.get("image_url"):
+            urls.append(html_lib.unescape(str(sl["image_url"]).strip()))
+    for text_key in ("content", "html_content"):
+        raw = str(args.get(text_key) or "")
+        for match in _MD_IMAGE_URL_RE.finditer(raw):
+            urls.append(html_lib.unescape(match.group(1).strip()))
+        for match in _HTML_IMG_SRC_RE.finditer(raw):
+            urls.append(html_lib.unescape(match.group(1).strip()))
+    return urls
+
+
 class AgentCog(commands.Cog):
-    """Yume's LLM tool-calling orchestrator for Skills, Designed Docs, Proactive Chat, Search, Music NLP, and Server Mgmt."""
+    """Yume's LLM tool-calling orchestrator for Skills, Designed Docs, Proactive Chat, Search, Images, Music, and Mod."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -73,6 +96,8 @@ class AgentCog(commands.Cog):
         reply_to: discord.Message | None,
         content: str,
         file: discord.File | None = None,
+        files: list[discord.File] | None = None,
+        embeds: list[discord.Embed] | None = None,
         view: discord.ui.View | None = None,
     ) -> discord.Message | None:
         chunks = split_discord_message(content)
@@ -81,10 +106,15 @@ class AgentCog(commands.Cog):
         for idx, chunk in enumerate(chunks):
             is_last = idx == len(chunks) - 1
             kwargs: dict[str, Any] = {"content": chunk}
-            if is_last and file is not None:
-                kwargs["file"] = file
-            if is_last and view is not None:
-                kwargs["view"] = view
+            if is_last:
+                if files:
+                    kwargs["files"] = files
+                elif file is not None:
+                    kwargs["file"] = file
+                if embeds:
+                    kwargs["embeds"] = embeds
+                if view is not None:
+                    kwargs["view"] = view
 
             if idx == 0 and reply_to is not None:
                 try:
@@ -97,6 +127,96 @@ class AgentCog(commands.Cog):
         if last_msg is not None and isinstance(view, (ConfirmActionView, TrackDisambiguationView)):
             view.message = last_msg
         return last_msg
+
+    async def _send_web_images(
+        self,
+        *,
+        channel: discord.abc.Messageable,
+        reply_to: discord.Message | None,
+        query: str,
+        direct_url: str,
+        count: int,
+        caption: str,
+    ) -> tuple[bool, str]:
+        """Download verified web images and attach them natively inside Discord Embeds."""
+        target_count = max(1, min(4, count))
+        candidates: list[ImageResult] = []
+        if direct_url.strip():
+            candidates.append(
+                ImageResult(
+                    title=(caption or "Gambar dari Web")[:120],
+                    image_url=direct_url.strip(),
+                    source_url=direct_url.strip(),
+                )
+            )
+        elif query.strip():
+            candidates = await self.bot.web_search.search_images(query.strip(), max_results=max(target_count * 3, 6))
+        else:
+            return False, "Parameter `query` atau `url` harus diisi untuk menampilkan gambar."
+
+        if not candidates:
+            return False, f"Tidak ada gambar publik yang ditemukan untuk `{query or direct_url}`."
+
+        files: list[discord.File] = []
+        embeds: list[discord.Embed] = []
+        for idx, cand in enumerate(candidates, start=1):
+            if len(files) >= target_count:
+                break
+            fetched = await fetch_image(
+                cand.image_url,
+                referer=cand.source_url,
+                fallback_url=cand.thumbnail_url,
+            )
+            if fetched is None:
+                continue
+
+            fname = f"gambar_{len(files) + 1}{fetched.extension}"
+            files.append(discord.File(fp=io.BytesIO(fetched.data), filename=fname))
+
+            embed_title = (cand.title or query or "Gambar")[:250]
+            embed_kwargs: dict[str, Any] = {
+                "title": embed_title,
+                "color": discord.Color.from_rgb(14, 165, 233),
+            }
+            if caption and len(embeds) == 0:
+                embed_kwargs["description"] = caption[:300]
+            if cand.source_url.startswith(("http://", "https://")):
+                embed_kwargs["url"] = cand.source_url
+
+            embed = discord.Embed(**embed_kwargs)
+            embed.set_image(url=f"attachment://{fname}")
+            if fetched.width and fetched.height:
+                embed.set_footer(text=f"{fetched.width}x{fetched.height}px • Sumber web terverifikasi")
+            embeds.append(embed)
+
+        if not files:
+            return (
+                False,
+                f"Ditemukan {len(candidates)} kandidat gambar untuk `{query or direct_url}`, "
+                "tetapi semuanya gagal diunduh (host memblokir akses atau bukan gambar valid). "
+                "Coba kata kunci lain yang lebih umum.",
+            )
+
+        reply_label = (
+            f"Ini dia gambar untuk **{query or 'link tersebut'}**:"
+            if len(files) == 1
+            else f"Ini dia **{len(files)} gambar** untuk **{query or 'link tersebut'}**:"
+        )
+        try:
+            await self._send_reply(
+                channel=channel,
+                reply_to=reply_to,
+                content=reply_label,
+                files=files,
+                embeds=embeds,
+            )
+            return True, reply_label
+        except discord.Forbidden:
+            return (
+                False,
+                "Gagal mengirim gambar karena aku belum punya izin **`Attach Files`** atau **`Embed Links`** "
+                "di channel ini.",
+            )
 
     async def _summarize_channel(
         self,
@@ -265,6 +385,10 @@ class AgentCog(commands.Cog):
         mod_cog: ModerationCog | None = self.bot.get_cog("ModerationCog")  # type: ignore[assignment]
         proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
 
+        # Track thumbnail/source hints from search_images so document image downloads succeed reliably
+        image_fallbacks: dict[str, str] = {}
+        image_referers: dict[str, str] = {}
+
         for _ in range(self.bot.settings.max_tool_iterations):
             assistant_msg = await self.bot.llm.complete(messages, use_tools=True)
 
@@ -346,9 +470,31 @@ class AgentCog(commands.Cog):
                         args.get("query", ""),
                         max_results=int(args.get("max_results", 4)),
                     )
+                    for ir in img_results:
+                        if ir.thumbnail_url:
+                            image_fallbacks[ir.image_url] = ir.thumbnail_url
+                        if ir.source_url:
+                            image_referers[ir.image_url] = ir.source_url
                     messages.append(
                         {"role": "tool", "tool_call_id": tc.id, "content": format_image_results(img_results)}
                     )
+
+                elif fn_name == "send_web_image":
+                    sent_ok, status_msg = await self._send_web_images(
+                        channel=channel,
+                        reply_to=reply_to,
+                        query=str(args.get("query", "")),
+                        direct_url=str(args.get("url", "")),
+                        count=int(args.get("count", 1)),
+                        caption=str(args.get("caption", "")),
+                    )
+                    if sent_ok:
+                        self.bot.memory.add(channel_id, "user", user_text)
+                        self.bot.memory.add(channel_id, "assistant", status_msg)
+                        if proactive_cog is not None:
+                            proactive_cog.notify_direct_bot_reply(channel_id, status_msg)
+                        return
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": status_msg})
 
                 elif fn_name == "read_webpage":
                     try:
@@ -358,7 +504,15 @@ class AgentCog(commands.Cog):
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": page_text})
 
                 elif fn_name == "generate_file":
-                    generated = await create_file_async(
+                    doc_urls = _collect_doc_image_urls(args)
+                    image_map = await fetch_images_map(
+                        doc_urls,
+                        max_images=8,
+                        fallbacks=image_fallbacks,
+                        referers=image_referers,
+                    )
+                    generated = await asyncio.to_thread(
+                        create_file,
                         filename=str(args.get("filename", "dokumen.pdf")),
                         content=str(args.get("content", "")),
                         title=args.get("title"),
@@ -371,6 +525,7 @@ class AgentCog(commands.Cog):
                         slides=args.get("slides"),
                         images=args.get("images"),
                         charts=args.get("charts"),
+                        image_map=image_map,
                     )
                     dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
 
@@ -383,6 +538,8 @@ class AgentCog(commands.Cog):
                         meta_parts.append(f"Engine: `{generated.engine}`")
                     if generated.embedded_images > 0:
                         meta_parts.append(f"Gambar: {generated.embedded_images}")
+                    elif doc_urls:
+                        meta_parts.append("Gambar: 0 (host sumber gagal diunduh)")
                     if generated.embedded_charts > 0:
                         meta_parts.append(f"Grafik: {generated.embedded_charts}")
                     meta_line = f"\n*({' | '.join(meta_parts)})*" if meta_parts else ""
@@ -554,8 +711,8 @@ class AgentCog(commands.Cog):
         if not user_text:
             await message.reply(
                 f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa minta aku putar musik, "
-                "cari info web, bikinin dokumen berdesain + gambar (.pdf/.docx/.xlsx/.pptx), rangkum chat, "
-                "atau pakai skill dari GitHub (`/skills list`)."
+                "tampilkan gambar dari web, cari info, bikinin dokumen berdesain (.pdf/.docx/.xlsx/.pptx), "
+                "rangkum chat, atau pakai skill dari GitHub (`/skills list`)."
             )
             return
 
@@ -598,7 +755,7 @@ class AgentCog(commands.Cog):
 
     @app_commands.command(
         name="ask",
-        description="Ngobrol atau minta bantuan Yume (skills, buat dokumen+gambar, web search, musik, kelola server).",
+        description="Ngobrol atau minta bantuan Yume (gambar web, skills, dokumen, search, musik, kelola server).",
     )
     @app_commands.describe(prompt="Permintaan kamu untuk Yume dalam bahasa alami")
     async def slash_ask(self, interaction: discord.Interaction, prompt: str) -> None:

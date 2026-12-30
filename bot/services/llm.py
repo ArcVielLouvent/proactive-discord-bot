@@ -24,7 +24,12 @@ SYSTEM_PROMPT = (
     "1. SKILL-FIRST: Jika skill yang relevan sudah dimuat otomatis di bagian bawah prompt, WAJIB ikuti "
     "standar kualitas, desain, dan struktur dari skill tersebut. Jika butuh skill lain dari Daftar Skill, "
     "panggil `load_skill` terlebih dahulu.\n"
-    "2. DESAIN MENARIK & GAMBAR NYATA (ANTI-POLOS):\n"
+    "2. MENAMPILKAN GAMBAR DI CHAT DISCORD:\n"
+    "   - Discord TIDAK me-render Markdown gambar `![alt](url)` di pesan chat!\n"
+    "   - Saat user meminta mencari, menampilkan, atau mengirim gambar/foto dari web langsung di chat Discord "
+    "(tanpa meminta file PDF/DOCX/PPTX), WAJIB panggil `send_web_image` agar bot mengunduh dan melampirkannya "
+    "langsung sebagai attachment Embed asli.\n"
+    "3. DESAIN MENARIK & GAMBAR NYATA DI DOKUMEN (ANTI-POLOS):\n"
     "   - JANGAN pernah membuat PDF/DOCX/PPTX berupa teks polos atau dump Markdown mentah.\n"
     "   - Saat user meminta dokumen/slide/laporan disertai gambar, ilustrasi, atau desain menarik, "
     "WAJIB panggil `search_images` terlebih dahulu (1-2 query spesifik berbahasa Inggris/Indonesia) "
@@ -42,11 +47,11 @@ SYSTEM_PROMPT = (
     "+ `theme`, `subtitle`, `images`, dan `charts`.\n"
     "   - Untuk `.xlsx`, gunakan `sheets` multi-sheet dengan formula Excel asli (`=SUM(...)`, `=AVERAGE(...)`) "
     "dan `charts` bila ada data visual.\n"
-    "3. Musik: jika user memberi URL langsung, isi `raw_url`. Jika NLP, ekstrak `artist` dan `track` resmi "
+    "4. Musik: jika user memberi URL langsung, isi `raw_url`. Jika NLP, ekstrak `artist` dan `track` resmi "
     "seakurat mungkin. Set `ambiguous=true` jika permintaan sangat samar.\n"
-    "4. Web Search: untuk info terkini, gunakan `web_search` lalu `read_webpage` bila butuh ringkasan mendalam.\n"
-    "5. Moderasi & server management: panggil tool yang sesuai; jangan berpura-pura aksi selesai sebelum tool berjalan.\n"
-    "6. Jangan mengarang fakta atau URL gambar palsu—selalu ambil URL gambar dari hasil `search_images`."
+    "5. Web Search: untuk info terkini, gunakan `web_search` lalu `read_webpage` bila butuh ringkasan mendalam.\n"
+    "6. Moderasi & server management: panggil tool yang sesuai; jangan berpura-pura aksi selesai sebelum tool berjalan.\n"
+    "7. Jangan mengarang fakta atau URL gambar palsu—selalu ambil URL gambar dari hasil `search_images` atau `send_web_image`."
 )
 
 
@@ -148,7 +153,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "search_images",
             "description": (
-                "Mencari gambar publik berkualitas di web (DuckDuckGo Images / Wikimedia Commons) "
+                "Mencari gambar publik berkualitas di web (DuckDuckGo Images / Wikipedia / Wikimedia Commons) "
                 "untuk disisipkan ke dokumen PDF, DOCX, PPTX, atau HTML."
             ),
             "parameters": {
@@ -165,6 +170,40 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_web_image",
+            "description": (
+                "Mencari (atau mengunduh dari URL langsung) gambar dari web lalu menampilkannya langsung "
+                "di chat Discord sebagai attachment Embed asli. Gunakan tool ini setiap kali user minta "
+                "tampilkan/cari/kirim gambar atau foto di Discord."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Kata kunci gambar yang dicari di web (mis. 'Gunung Bromo sunrise').",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "URL gambar langsung (opsional, jika user memberikan link gambar tertentu).",
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": "Jumlah gambar yang dikirim ke chat (1-4).",
+                        "default": 1,
+                    },
+                    "caption": {
+                        "type": "string",
+                        "description": "Keterangan singkat opsional untuk menyertai gambar.",
+                    },
+                },
+                "required": [],
             },
         },
     },
@@ -630,7 +669,6 @@ class LLMAgentClient:
         self.reasoning_effort = reasoning_effort.strip().lower()
         self.max_retries_per_model = max(1, max_retries_per_model)
         self.retry_delay_seconds = max(0.0, retry_delay_seconds)
-        # Keep SDK internal retries low so our model-failover loop reacts quickly to 503/429 spikes
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=1)
 
     @property
@@ -670,7 +708,6 @@ class LLMAgentClient:
                     last_error = exc
                     status = exc.status_code
 
-                    # If a fallback model does not accept reasoning_effort, retry it once without that param
                     if status == 400 and include_reasoning and "reasoning" in str(exc).lower():
                         include_reasoning = False
                         continue
@@ -701,7 +738,6 @@ class LLMAgentClient:
                             break
                         raise
 
-                    # If a fallback model itself is unavailable/not-found (404), continue to next fallback
                     if model_idx > 0 and status == 404 and model_idx + 1 < len(models):
                         logger.warning("Model fallback '%s' tidak ditemukan (404), lanjut model berikutnya.", model_name)
                         break

@@ -38,7 +38,7 @@ def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
 
 
 def test_agent_tools_schema_integrity() -> None:
-    assert len(AGENT_TOOLS) == 17
+    assert len(AGENT_TOOLS) == 18
     names = set()
     for tool in AGENT_TOOLS:
         assert tool["type"] == "function"
@@ -48,7 +48,14 @@ def test_agent_tools_schema_integrity() -> None:
         assert fn["description"]
         assert fn["parameters"]["type"] == "object"
         assert "properties" in fn["parameters"]
-    assert {"list_skills", "load_skill", "read_skill_resource", "sync_skills", "search_images"}.issubset(names)
+    assert {
+        "list_skills",
+        "load_skill",
+        "read_skill_resource",
+        "sync_skills",
+        "search_images",
+        "send_web_image",
+    }.issubset(names)
 
 
 def test_split_discord_message_respects_limit() -> None:
@@ -96,7 +103,9 @@ async def test_llm_client_falls_back_on_503() -> None:
             req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
             resp = httpx.Response(503, request=req, json={"error": {"code": 503, "message": "high demand"}})
             raise InternalServerError("503", response=resp, body=None)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Halo dari fallback!", tool_calls=None))])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Halo dari fallback!", tool_calls=None))]
+        )
 
     client.client.chat.completions.create = _fake_create  # type: ignore[method-assign]
     msg = await client.complete([{"role": "user", "content": "halo"}], use_tools=False)

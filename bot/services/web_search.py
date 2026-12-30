@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import socket
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -13,6 +14,21 @@ try:
     from ddgs import DDGS
 except ImportError:
     from duckduckgo_search import DDGS
+
+logger = logging.getLogger(__name__)
+
+WIKIMEDIA_USER_AGENT = (
+    "YumeDiscordBot/1.0 (https://github.com/ArcVielLouvent/proactive-discord-bot; discord-bot)"
+)
+
+_SKIP_IMAGE_EXTENSIONS = (".svg", ".ico", ".pdf", ".djvu", ".tif", ".tiff", ".bmp")
+_SKIP_IMAGE_HOSTS = (
+    "lookaside.fbsbx.com",
+    "lookaside.instagram.com",
+    "instagram.com",
+    "facebook.com",
+    "tiktok.com",
+)
 
 
 @dataclass(frozen=True)
@@ -29,6 +45,7 @@ class ImageResult:
     source_url: str
     width: int = 0
     height: int = 0
+    thumbnail_url: str = ""
 
 
 _BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "metadata.google.internal"}
@@ -45,6 +62,20 @@ def _is_disallowed_ip(ip_str: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
     )
+
+
+def _is_usable_image_url(url: str) -> bool:
+    cleaned = (url or "").strip()
+    if not cleaned.startswith(("http://", "https://")):
+        return False
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    path_lower = (parsed.path or "").lower()
+    if any(host == bad or host.endswith(f".{bad}") for bad in _SKIP_IMAGE_HOSTS):
+        return False
+    if path_lower.endswith(_SKIP_IMAGE_EXTENSIONS):
+        return False
+    return True
 
 
 def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
@@ -110,56 +141,91 @@ class WebSearchService:
                 results = await self._search_tavily(clean_query, clamped)
                 if results:
                     return results
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Tavily search gagal: %s", exc)
 
         if self.brave_api_key:
             try:
                 results = await self._search_brave(clean_query, clamped)
                 if results:
                     return results
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Brave search gagal: %s", exc)
 
         return await self._search_duckduckgo(clean_query, clamped)
 
     async def search_images(self, query: str, max_results: int = 4) -> list[ImageResult]:
-        """Search public web images (DuckDuckGo Images -> Wikimedia Commons fallback)."""
+        """Search public web images (DuckDuckGo Images -> Wikipedia PageImages -> Wikimedia Commons)."""
         clean_query = (query or "").strip()
         if not clean_query:
             return []
         clamped = max(1, min(8, max_results))
 
-        # 1. Try DuckDuckGo Images
+        collected: list[ImageResult] = []
+        seen_urls: set[str] = set()
+
+        def _merge(items: list[ImageResult]) -> None:
+            for item in items:
+                if item.image_url in seen_urls:
+                    continue
+                seen_urls.add(item.image_url)
+                collected.append(item)
+                if len(collected) >= clamped:
+                    return
+
+        # 1. DuckDuckGo Images (broadest web coverage)
         try:
             ddg_imgs = await self._search_images_duckduckgo(clean_query, clamped)
-            if ddg_imgs:
-                return ddg_imgs
-        except Exception:
-            pass
+            _merge(ddg_imgs)
+        except Exception as exc:
+            logger.warning("DuckDuckGo image search gagal untuk '%s': %s", clean_query, exc)
 
-        # 2. Reliable fallback: Wikimedia Commons public API (no API key required, works on cloud IPs)
-        try:
-            return await self._search_images_wikimedia(clean_query, clamped)
-        except Exception:
-            return []
+        # 2. Wikipedia PageImages (clean lead photographs; reliable on cloud IPs)
+        if len(collected) < clamped:
+            for lang in ("en", "id"):
+                if len(collected) >= clamped:
+                    break
+                try:
+                    wp_imgs = await self._search_images_wikipedia(clean_query, clamped - len(collected), lang=lang)
+                    _merge(wp_imgs)
+                except Exception as exc:
+                    logger.warning("Wikipedia (%s) image search gagal untuk '%s': %s", lang, clean_query, exc)
+
+        # 3. Wikimedia Commons bitmap search fallback
+        if len(collected) < clamped:
+            try:
+                wm_imgs = await self._search_images_wikimedia(clean_query, clamped - len(collected))
+                _merge(wm_imgs)
+            except Exception as exc:
+                logger.warning("Wikimedia Commons image search gagal untuk '%s': %s", clean_query, exc)
+
+        return collected[:clamped]
 
     async def _search_images_duckduckgo(self, query: str, max_results: int) -> list[ImageResult]:
         def _run() -> list[ImageResult]:
             with DDGS() as ddgs:
-                raw = list(ddgs.images(query, max_results=max_results * 2))
+                raw = list(ddgs.images(query, max_results=max(max_results * 3, 6)))
             results: list[ImageResult] = []
             for item in raw:
-                img_url = (item.get("image") or "").strip()
-                if not img_url.startswith(("http://", "https://")):
-                    continue
+                img_url = str(item.get("image") or "").strip()
+                thumb_url = str(item.get("thumbnail") or "").strip()
+                if not _is_usable_image_url(img_url):
+                    if _is_usable_image_url(thumb_url):
+                        img_url = thumb_url
+                        thumb_url = ""
+                    else:
+                        continue
+                elif not _is_usable_image_url(thumb_url):
+                    thumb_url = ""
+
                 results.append(
                     ImageResult(
                         title=str(item.get("title") or query)[:120],
                         image_url=img_url,
-                        source_url=str(item.get("url") or ""),
+                        source_url=str(item.get("url") or "").strip(),
                         width=int(item.get("width") or 0),
                         height=int(item.get("height") or 0),
+                        thumbnail_url=thumb_url,
                     )
                 )
                 if len(results) >= max_results:
@@ -168,44 +234,97 @@ class WebSearchService:
 
         return await asyncio.to_thread(_run)
 
+    async def _search_images_wikipedia(
+        self,
+        query: str,
+        max_results: int,
+        *,
+        lang: str = "en",
+    ) -> list[ImageResult]:
+        params = {
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrsearch": query,
+            "gsrlimit": str(max(max_results * 2, 4)),
+            "prop": "pageimages",
+            "piprop": "thumbnail",
+            "pithumbsize": "1200",
+        }
+        headers = {"User-Agent": WIKIMEDIA_USER_AGENT}
+        endpoint = f"https://{lang}.wikipedia.org/w/api.php"
+        async with httpx.AsyncClient(timeout=self.timeout, headers=headers) as client:
+            resp = await client.get(endpoint, params=params)
+            resp.raise_for_status()
+            pages = (resp.json().get("query") or {}).get("pages") or {}
+
+        results: list[ImageResult] = []
+        for page in sorted(pages.values(), key=lambda p: p.get("index", 999)):
+            thumb = page.get("thumbnail") or {}
+            img_url = str(thumb.get("source") or "").strip()
+            if not _is_usable_image_url(img_url):
+                continue
+            width = int(thumb.get("width") or 0)
+            height = int(thumb.get("height") or 0)
+            if width and width < 200:
+                continue
+            pageid = page.get("pageid")
+            src_url = f"https://{lang}.wikipedia.org/?curid={pageid}" if pageid else ""
+            results.append(
+                ImageResult(
+                    title=str(page.get("title") or query)[:120],
+                    image_url=img_url,
+                    source_url=src_url,
+                    width=width,
+                    height=height,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
     async def _search_images_wikimedia(self, query: str, max_results: int) -> list[ImageResult]:
         params = {
             "action": "query",
             "format": "json",
             "generator": "search",
             "gsrnamespace": "6",  # File namespace
-            "gsrsearch": query,
-            "gsrlimit": str(max_results * 2),
+            "gsrsearch": f"{query} filetype:bitmap",
+            "gsrlimit": str(max(max_results * 3, 6)),
             "prop": "imageinfo",
             "iiprop": "url|size|mime",
             "iiurlwidth": "1200",
         }
-        headers = {"User-Agent": "YumeDiscordBot/1.0 (+https://github.com/ArcVielLouvent)"}
+        headers = {"User-Agent": WIKIMEDIA_USER_AGENT}
         async with httpx.AsyncClient(timeout=self.timeout, headers=headers) as client:
             resp = await client.get("https://commons.wikimedia.org/w/api.php", params=params)
             resp.raise_for_status()
             pages = (resp.json().get("query") or {}).get("pages") or {}
 
         results: list[ImageResult] = []
-        for page in pages.values():
+        for page in sorted(pages.values(), key=lambda p: p.get("index", 999)):
             infos = page.get("imageinfo") or []
             if not infos:
                 continue
             info = infos[0]
-            mime = str(info.get("mime") or "")
-            if not mime.startswith(("image/jpeg", "image/png", "image/webp")):
+            mime = str(info.get("mime") or "").lower()
+            if mime not in {"image/jpeg", "image/png", "image/webp"}:
                 continue
-            img_url = str(info.get("thumburl") or info.get("url") or "")
-            if not img_url:
+            img_url = str(info.get("thumburl") or info.get("url") or "").strip()
+            if not _is_usable_image_url(img_url):
+                continue
+            width = int(info.get("thumbwidth") or info.get("width") or 0)
+            height = int(info.get("thumbheight") or info.get("height") or 0)
+            if (width and width < 200) or (height and height < 120):
                 continue
             title = str(page.get("title") or query).removeprefix("File:")
             results.append(
                 ImageResult(
                     title=title[:120],
                     image_url=img_url,
-                    source_url=str(info.get("descriptionurl") or ""),
-                    width=int(info.get("thumbwidth") or info.get("width") or 0),
-                    height=int(info.get("thumbheight") or info.get("height") or 0),
+                    source_url=str(info.get("descriptionurl") or "").strip(),
+                    width=width,
+                    height=height,
                 )
             )
             if len(results) >= max_results:
@@ -274,7 +393,7 @@ class WebSearchService:
     async def read_webpage(self, url: str, max_chars: int = 6000) -> str:
         """Fetch clean readable text from a webpage via r.jina.ai with BeautifulSoup fallback."""
         safe_url = validate_public_url(url, resolve_dns=True)
-        headers = {"User-Agent": "ProactiveDiscordBot/1.0 (+https://github.com/ArcVielLouvent)"}
+        headers = {"User-Agent": WIKIMEDIA_USER_AGENT}
 
         async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True, headers=headers) as client:
             try:
@@ -312,5 +431,6 @@ def format_image_results(results: list[ImageResult]) -> str:
     blocks = []
     for idx, res in enumerate(results, start=1):
         dim = f" ({res.width}x{res.height})" if res.width and res.height else ""
-        blocks.append(f"{idx}. {res.title}{dim}\n   Image URL: {res.image_url}\n   Sumber: {res.source_url}")
+        src_line = f"\n   Sumber: {res.source_url}" if res.source_url else ""
+        blocks.append(f"{idx}. {res.title}{dim}\n   Image URL: {res.image_url}{src_line}")
     return "\n\n".join(blocks)

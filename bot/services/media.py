@@ -2,22 +2,35 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html as html_lib
 import io
 import logging
 import math
 import os
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 
-from bot.services.web_search import validate_public_url
+from bot.services.web_search import WIKIMEDIA_USER_AGENT, validate_public_url
 
 logger = logging.getLogger(__name__)
 
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB download cap
 _MAX_IMAGE_DIM = 1400
+_MAX_REDIRECTS = 5
+
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+# Deliberately omit image/avif so CDNs serve JPEG/PNG/WEBP supported by Pillow in python:3.12-slim
+_IMAGE_ACCEPT_HEADER = "image/jpeg,image/png,image/webp,*/*;q=0.5"
+
+_BLOCKED_CONTENT_TYPES = ("text/html", "application/json", "application/xml", "image/svg+xml", "text/plain")
 
 _REGULAR_FONTS = (
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -46,6 +59,10 @@ class FetchedImage:
         encoded = base64.b64encode(self.data).decode("ascii")
         return f"data:{self.mime_type};base64,{encoded}"
 
+    @property
+    def extension(self) -> str:
+        return ".png" if self.mime_type == "image/png" else ".jpg"
+
 
 def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = _BOLD_FONTS if bold else _REGULAR_FONTS
@@ -58,8 +75,41 @@ def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | Ima
     return ImageFont.load_default()
 
 
+def _is_wikimedia_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "wikimedia.org" in host or "wikipedia.org" in host
+
+
+def build_image_request_headers(url: str, *, referer: str = "", minimal: bool = False) -> dict[str, str]:
+    """Choose compliant headers per host so Wikimedia never returns 403 for spoofed Chrome UAs."""
+    if _is_wikimedia_host(url):
+        return {
+            "User-Agent": WIKIMEDIA_USER_AGENT,
+            "Accept": _IMAGE_ACCEPT_HEADER,
+        }
+
+    if minimal:
+        return {
+            "User-Agent": WIKIMEDIA_USER_AGENT,
+            "Accept": "image/*,*/*;q=0.5",
+        }
+
+    headers: dict[str, str] = {
+        "User-Agent": _BROWSER_USER_AGENT,
+        "Accept": _IMAGE_ACCEPT_HEADER,
+    }
+    clean_ref = (referer or "").strip()
+    if clean_ref.startswith(("http://", "https://")):
+        headers["Referer"] = clean_ref
+    else:
+        parsed = urlparse(url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
+    return headers
+
+
 def normalize_image_bytes(raw_bytes: bytes, max_dim: int = _MAX_IMAGE_DIM) -> tuple[bytes, str, int, int]:
-    """Validate and normalize downloaded images (handles WEBP/CMYK/RGBA cleanly for PDF/DOCX/PPTX)."""
+    """Validate and normalize downloaded images (handles WEBP/CMYK/RGBA cleanly for PDF/DOCX/PPTX/Discord)."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
         img.load()
         orig_format = (img.format or "").upper()
@@ -82,54 +132,148 @@ def normalize_image_bytes(raw_bytes: bytes, max_dim: int = _MAX_IMAGE_DIM) -> tu
         return out.getvalue(), "image/jpeg", img.width, img.height
 
 
-async def fetch_image(url: str, *, timeout: float = 10.0) -> FetchedImage | None:
-    """Safely download and normalize a public web image (SSRF-protected)."""
-    try:
-        safe_url = validate_public_url(url, resolve_dns=True)
-    except ValueError as exc:
-        logger.debug("URL gambar diblokir (%s): %s", url, exc)
+async def _get_with_safe_redirects(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+) -> httpx.Response:
+    current = url
+    for _ in range(_MAX_REDIRECTS + 1):
+        safe_current = validate_public_url(current, resolve_dns=True)
+        resp = await client.get(safe_current, headers=headers)
+        if resp.is_redirect:
+            location = resp.headers.get("location")
+            if not location:
+                resp.raise_for_status()
+            current = urljoin(safe_current, location)
+            continue
+        return resp
+    raise ValueError("Terlalu banyak redirect saat mengunduh gambar.")
+
+
+async def _download_single_url(
+    url: str,
+    *,
+    timeout: float,
+    referer: str = "",
+) -> FetchedImage | None:
+    clean_url = html_lib.unescape((url or "").strip())
+    if not clean_url:
         return None
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept": "image/avif,image/webp,image/apng,image/png,image/jpeg,image/*,*/*;q=0.8",
-    }
+    attempts = [build_image_request_headers(clean_url, referer=referer, minimal=False)]
+    if not _is_wikimedia_host(clean_url):
+        attempts.append(build_image_request_headers(clean_url, minimal=True))
 
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
-            resp = await client.get(safe_url)
-            resp.raise_for_status()
-            if len(resp.content) > _MAX_IMAGE_BYTES:
-                logger.debug("Ukuran gambar terlalu besar (%d bytes): %s", len(resp.content), url)
-                return None
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        for idx, headers in enumerate(attempts):
+            try:
+                resp = await _get_with_safe_redirects(client, clean_url, headers)
+                if resp.status_code in {403, 406, 429} and idx + 1 < len(attempts):
+                    logger.warning(
+                        "Unduh gambar '%s' HTTP %s, mencoba ulang dengan header alternatif...",
+                        clean_url[:100],
+                        resp.status_code,
+                    )
+                    continue
+                resp.raise_for_status()
 
-            data, mime_type, width, height = await asyncio.to_thread(normalize_image_bytes, resp.content)
-            return FetchedImage(url=url, data=data, mime_type=mime_type, width=width, height=height)
-    except Exception as exc:
-        logger.debug("Gagal mengunduh gambar %s: %s", url, exc)
-        return None
+                content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if any(content_type.startswith(bad) for bad in _BLOCKED_CONTENT_TYPES):
+                    logger.warning(
+                        "Respons URL gambar bukan raster valid (Content-Type=%s): %s",
+                        content_type,
+                        clean_url[:100],
+                    )
+                    return None
+
+                content_len = resp.headers.get("content-length")
+                if content_len and content_len.isdigit() and int(content_len) > _MAX_IMAGE_BYTES:
+                    logger.warning("Ukuran gambar melebihi batas (%s bytes): %s", content_len, clean_url[:100])
+                    return None
+
+                if len(resp.content) > _MAX_IMAGE_BYTES:
+                    logger.warning("Ukuran gambar melebihi batas (%d bytes): %s", len(resp.content), clean_url[:100])
+                    return None
+
+                data, mime_type, width, height = await asyncio.to_thread(normalize_image_bytes, resp.content)
+                return FetchedImage(url=clean_url, data=data, mime_type=mime_type, width=width, height=height)
+            except Exception as exc:
+                logger.warning("Gagal mengunduh gambar '%s': %s", clean_url[:100], exc)
+                if idx + 1 >= len(attempts):
+                    return None
+    return None
 
 
-async def fetch_images_map(urls: list[str], *, max_images: int = 8) -> dict[str, FetchedImage]:
-    """Download multiple unique image URLs concurrently."""
-    unique_urls: list[str] = []
-    seen: set[str] = set()
+async def fetch_image(
+    url: str,
+    *,
+    timeout: float = 10.0,
+    referer: str = "",
+    fallback_url: str = "",
+) -> FetchedImage | None:
+    """Safely download and normalize a public web image (SSRF-protected, host-aware headers, fallback URL)."""
+    result = await _download_single_url(url, timeout=timeout, referer=referer)
+    if result is not None:
+        return result
+
+    clean_fallback = html_lib.unescape((fallback_url or "").strip())
+    if clean_fallback and clean_fallback != html_lib.unescape((url or "").strip()):
+        logger.warning("Mencoba URL thumbnail fallback untuk gambar '%s'", url[:80])
+        fb_result = await _download_single_url(clean_fallback, timeout=timeout)
+        if fb_result is not None:
+            return FetchedImage(
+                url=html_lib.unescape((url or "").strip()),
+                data=fb_result.data,
+                mime_type=fb_result.mime_type,
+                width=fb_result.width,
+                height=fb_result.height,
+            )
+    return None
+
+
+async def fetch_images_map(
+    urls: list[str],
+    *,
+    max_images: int = 8,
+    fallbacks: dict[str, str] | None = None,
+    referers: dict[str, str] | None = None,
+) -> dict[str, FetchedImage]:
+    """Download multiple unique image URLs concurrently, preserving both raw & HTML-unescaped keys."""
+    fb_map = fallbacks or {}
+    ref_map = referers or {}
+
+    unique_pairs: list[tuple[str, str]] = []
+    seen_clean: set[str] = set()
     for raw in urls:
-        cleaned = (raw or "").strip()
-        if cleaned and cleaned not in seen and cleaned.startswith(("http://", "https://")):
-            seen.add(cleaned)
-            unique_urls.append(cleaned)
-        if len(unique_urls) >= max_images:
+        raw_stripped = (raw or "").strip()
+        cleaned = html_lib.unescape(raw_stripped)
+        if cleaned and cleaned not in seen_clean and cleaned.startswith(("http://", "https://")):
+            seen_clean.add(cleaned)
+            unique_pairs.append((raw_stripped, cleaned))
+        if len(unique_pairs) >= max_images:
             break
 
-    if not unique_urls:
+    if not unique_pairs:
         return {}
 
-    fetched = await asyncio.gather(*(fetch_image(u) for u in unique_urls))
-    return {img.url: img for img in fetched if img is not None}
+    coros = [
+        fetch_image(
+            cleaned,
+            referer=ref_map.get(cleaned) or ref_map.get(raw_key) or "",
+            fallback_url=fb_map.get(cleaned) or fb_map.get(raw_key) or "",
+        )
+        for raw_key, cleaned in unique_pairs
+    ]
+    fetched = await asyncio.gather(*coros)
+
+    result_map: dict[str, FetchedImage] = {}
+    for (raw_key, cleaned), img in zip(unique_pairs, fetched):
+        if img is not None:
+            result_map[cleaned] = img
+            result_map[raw_key] = img
+            result_map[html_lib.escape(cleaned, quote=True)] = img
+    return result_map
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -168,7 +312,6 @@ def render_chart_png(
     if not pairs:
         pairs = [("Data", 1.0)]
 
-    # Render at 2x resolution then downsample for crisp anti-aliased edges
     w, h = 1600, 920
     img = Image.new("RGB", (w, h), (255, 255, 255))
     draw = ImageDraw.Draw(img)
@@ -183,7 +326,6 @@ def render_chart_png(
     grid = (226, 232, 240)
     colors = [_hex_to_rgb(c) for c in palette]
 
-    # Subtle outer frame
     draw.rounded_rectangle([18, 18, w - 18, h - 18], radius=24, outline=(226, 232, 240), width=3, fill=(255, 255, 255))
     draw.text((70, 52), title[:62], fill=ink, font=title_font)
 
@@ -201,11 +343,9 @@ def render_chart_png(
             color = colors[idx % len(colors)]
             draw.pieslice(bbox, start=start_angle, end=start_angle + sweep, fill=color, outline=(255, 255, 255), width=4)
             start_angle += sweep
-        # Donut hole for modern look
         inner_r = int(r * 0.52)
         draw.ellipse([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], fill=(255, 255, 255))
 
-        # Legend on right side
         lx, ly = 860, 220
         for idx, (lbl, val) in enumerate(pairs[:10]):
             pct = (max(0.0, val) / total) * 100.0
@@ -265,7 +405,6 @@ def render_chart_png(
             draw.text((px - 28, py - 42), _fmt_val(val), fill=ink, font=value_font)
 
     else:
-        # Vertical Bar Chart (default)
         left, right, top, bottom = 140, 1490, 180, 750
         max_val = max((max(0.0, v) for _, v in pairs), default=1.0) or 1.0
 
@@ -292,7 +431,6 @@ def render_chart_png(
             short_lbl = lbl[:14]
             draw.text((cx - len(short_lbl) * 6, bottom + 22), short_lbl, fill=ink, font=axis_font)
 
-    # Downsample 2x -> crisp 800x460 PNG
     final = img.resize((800, 460), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     final.save(buf, format="PNG", optimize=True)
@@ -310,7 +448,6 @@ def make_decorative_placeholder_banner(title: str, primary_hex: str, accent_hex:
         ratio = x / max(1, w - 1)
         col = tuple(int(p_rgb[i] * (1 - ratio) + a_rgb[i] * ratio) for i in range(3))
         draw.line([(x, 0), (x, h)], fill=col)
-    # Soft geometric circles
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
     for cx, cy, r, alpha in ((1020, 40, 180, 38), (1120, 210, 140, 28), (140, 240, 120, 24)):
