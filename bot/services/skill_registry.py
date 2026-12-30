@@ -34,17 +34,42 @@ _TEXT_RESOURCE_EXTENSIONS = {
 }
 _MAX_EXTRACT_FILE_BYTES = 2 * 1024 * 1024  # 2 MB per file cap (keeps GCP e2-micro disk lean)
 
-# Deterministic routing rules to guarantee synced GitHub skills are actually loaded for matching tasks
+# Deterministic routing rules to guarantee synced/local skills are actually loaded for matching tasks
 _SKILL_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "structured-learning",
+        (
+            "ajarin",
+            "ajari",
+            "ajarkan",
+            "belajar",
+            "les ",
+            "kursus",
+            "kurikulum",
+            "materi ",
+            "pelajaran",
+            "bahasa jepang",
+            "kanji",
+            "hiragana",
+            "katakana",
+            "jlpt",
+            "hangul",
+            "aksara",
+            "teach me",
+            "tutor",
+            "study plan",
+            "latihan soal",
+        ),
+    ),
     ("pdf", (".pdf", " pdf", "pdf ", "laporan", "makalah", "ebook", "e-book", "brosur", "modul", "dokumen riset")),
     ("docx", (".docx", "docx", " word", "ms word", "proposal", "surat resmi", "undangan", "notulen", "kontrak")),
     ("pptx", (".pptx", "pptx", "powerpoint", "slide", "presentasi", "pitch deck", "deck")),
     ("xlsx", (".xlsx", "xlsx", "excel", "spreadsheet", "anggaran", "budget", "keuangan", "tracker")),
     (
         "theme-factory",
-        ("desain", "design", "menarik", "estetik", "cantik", "visual", "tema", "warna", "layout", "infografis", "gambar"),
+        ("desain", "design", "menarik", "estetik", "cantik", "visual", "tema", "warna", "layout", "infografis"),
     ),
-    ("canvas-design", ("poster", "flyer", "infografis", "visual", "desain menarik")),
+    ("canvas-design", ("poster", "flyer", "infografis", "desain menarik")),
     ("frontend-design", (".html", "landing page", "halaman web", "ui ", "web page", "website")),
     ("doc-coauthoring", ("proposal", "spesifikasi", "spec", "prd", "rfc", "whitepaper")),
     ("internal-comms", ("pengumuman", "announcement", "memo", "newsletter", "status update")),
@@ -422,9 +447,9 @@ class SkillRegistry:
             f"Deskripsi: {description}\n"
             f"File pendukung tersedia (`read_skill_resource`): {resource_block}\n"
             f"Adaptasi Eksekusi Yume (PENTING): Terapkan standar desain, tipografi, struktur, dan kualitas dari "
-            f"skill ini menggunakan tool `search_images` (untuk mengambil gambar relevan dari web) dan "
-            f"`generate_file` (dengan `html_content` HTML+CSS penuh untuk `.pdf`/`.html`, `theme`, `images`, "
-            f"`charts`, `slides`, `sheets`). JANGAN keluarkan dokumen teks polos tanpa desain.\n\n"
+            f"skill ini menggunakan tool yang sesuai (`create_study_card` untuk kartu Kanji/aksara/konsep, "
+            f"`search_images`/`display_web_images` untuk gambar web, dan `generate_file` dengan `html_content` "
+            f"HTML+CSS penuh untuk `.pdf`/`.html`, `theme`, `images`, `charts`, `slides`, `sheets`).\n\n"
             f"---\n{body_trimmed}"
         )
 

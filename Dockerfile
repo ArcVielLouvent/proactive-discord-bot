@@ -2,19 +2,17 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install WeasyPrint (Pango/Cairo/HarfBuzz) + Unicode fonts for rich HTML/CSS->PDF & visual rendering
+# Install WeasyPrint native libs (Pango/Cairo/GdkPixbuf) + clean Latin & Japanese CJK fonts
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        libcairo2 \
         libpango-1.0-0 \
-        libpangocairo-1.0-0 \
         libpangoft2-1.0-0 \
-        libharfbuzz0b \
+        libcairo2 \
         libgdk-pixbuf-2.0-0 \
-        libffi-dev \
         shared-mime-info \
         fonts-dejavu-core \
         fonts-liberation \
+        fonts-ipafont-gothic \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
@@ -26,6 +24,5 @@ COPY skills/ ./skills/
 RUN mkdir -p /app/data/skills
 
 ENV PYTHONUNBUFFERED=1
-ENV MPLBACKEND=Agg
 
 CMD ["python", "-m", "bot.main"]
