@@ -6,6 +6,7 @@ from bot.services.llm import (
     AGENT_TOOLS,
     SYSTEM_PROMPT,
     ChannelMemory,
+    build_system_prompt,
     serialize_assistant_tool_message,
     split_discord_message,
 )
@@ -15,6 +16,14 @@ def test_yume_persona_in_system_prompt() -> None:
     assert "Yume" in SYSTEM_PROMPT
     assert "cewek" in SYSTEM_PROMPT.lower()
     assert "'aku'" in SYSTEM_PROMPT
+    assert "load_skill" in SYSTEM_PROMPT
+
+
+def test_build_system_prompt_injects_skill_catalog() -> None:
+    prompt = build_system_prompt("- `docx` (anthropics/skills): Word docs")
+    assert "Katalog Skill Tersedia" in prompt
+    assert "`docx`" in prompt
+    assert build_system_prompt("") == SYSTEM_PROMPT
 
 
 def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
@@ -30,7 +39,7 @@ def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
 
 
 def test_agent_tools_schema_integrity() -> None:
-    assert len(AGENT_TOOLS) == 12
+    assert len(AGENT_TOOLS) == 14
     names = set()
     for tool in AGENT_TOOLS:
         assert tool["type"] == "function"
@@ -40,6 +49,7 @@ def test_agent_tools_schema_integrity() -> None:
         assert fn["description"]
         assert fn["parameters"]["type"] == "object"
         assert "properties" in fn["parameters"]
+    assert {"list_skills", "load_skill", "generate_file"}.issubset(names)
 
 
 def test_split_discord_message_respects_limit() -> None:
