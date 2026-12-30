@@ -5,14 +5,7 @@ import logging
 from collections import defaultdict, deque
 from typing import Any
 
-from openai import (
-    APIConnectionError,
-    APIStatusError,
-    APITimeoutError,
-    AsyncOpenAI,
-    InternalServerError,
-    RateLimitError,
-)
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 logger = logging.getLogger(__name__)
 
@@ -583,21 +576,22 @@ def split_discord_message(text: str, limit: int = 1950) -> list[str]:
     return chunks
 
 
-def format_user_friendly_llm_error(exc: Exception) -> str:
-    """Turn raw OpenAI/Gemini HTTP 503/429 exceptions into concise Indonesian replies for Discord."""
+def format_llm_error(exc: Exception) -> str:
+    """Turn raw provider exceptions (e.g. 503 overload / 429 rate limit) into clean user-facing text."""
     status = getattr(exc, "status_code", None)
-    text = str(exc)
-    if status == 503 or "503" in text or "UNAVAILABLE" in text:
+    if status == 503:
         return (
-            "Server AI (Gemini) lagi padat banget / overload sementara (`503 UNAVAILABLE`). "
-            "Coba kirim ulang 15–30 detik lagi ya!"
+            "Maaf ya, server AI sedang penuh (error `503 Service Unavailable`) dan semua model cadangan ikut sibuk. "
+            "Coba kirim ulang sebentar lagi ya!"
         )
-    if status == 429 or "429" in text or "RESOURCE_EXHAUSTED" in text:
+    if status == 429:
         return (
-            "Kuota request API AI lagi kena limit sementara (`429 Rate Limit`). "
-            "Tunggu sebentar lalu coba lagi ya!"
+            "Maaf ya, kuota request API AI lagi kena batas sementara (`429 Rate Limit`). "
+            "Tunggu beberapa detik lalu coba lagi ya!"
         )
-    return f"Maaf ya, ada kendala waktu aku memproses permintaanmu: `{text[:260]}`"
+    if status in {500, 502, 504} or isinstance(exc, (APITimeoutError, APIConnectionError)):
+        return "Maaf ya, koneksi ke server AI sempat gangguan sementara. Coba kirim ulang sebentar lagi!"
+    return f"Maaf ya, ada kendala waktu aku memproses permintaanmu: `{str(exc)[:220]}`"
 
 
 class ChannelMemory:
@@ -626,18 +620,22 @@ class LLMAgentClient:
         api_key: str,
         base_url: str,
         model: str,
-        reasoning_effort: str = "",
         fallback_models: tuple[str, ...] = (),
+        reasoning_effort: str = "",
         max_retries_per_model: int = 2,
-        retry_base_delay: float = 1.5,
+        retry_delay_seconds: float = 1.5,
     ) -> None:
         self.model = model
+        self.fallback_models = tuple(m.strip() for m in fallback_models if m and m.strip() and m.strip() != model)
         self.reasoning_effort = reasoning_effort.strip().lower()
-        self.fallback_models = tuple(m.strip() for m in fallback_models if m.strip() and m.strip() != model)
         self.max_retries_per_model = max(1, max_retries_per_model)
-        self.retry_base_delay = max(0.0, retry_base_delay)
-        # Keep SDK internal retries low so our own retry + automatic model fallback handles 503/429 smoothly
+        self.retry_delay_seconds = max(0.0, retry_delay_seconds)
+        # Keep SDK internal retries low so our model-failover loop reacts quickly to 503/429 spikes
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=1)
+
+    @property
+    def candidate_models(self) -> list[str]:
+        return [self.model, *self.fallback_models]
 
     async def complete(
         self,
@@ -645,58 +643,83 @@ class LLMAgentClient:
         *,
         use_tools: bool = True,
     ) -> Any:
-        models_to_try = [self.model, *self.fallback_models]
+        models = self.candidate_models
         last_error: Exception | None = None
 
-        for model_idx, model_name in enumerate(models_to_try):
-            kwargs: dict[str, Any] = {
-                "model": model_name,
-                "messages": messages,
-                "temperature": 0.4,
-            }
-            if model_idx == 0 and self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}:
-                kwargs["reasoning_effort"] = self.reasoning_effort
-            if use_tools:
-                kwargs["tools"] = AGENT_TOOLS
-                kwargs["tool_choice"] = "auto"
+        for model_idx, model_name in enumerate(models):
+            include_reasoning = self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}
 
             for attempt in range(self.max_retries_per_model):
+                kwargs: dict[str, Any] = {
+                    "model": model_name,
+                    "messages": messages,
+                    "temperature": 0.4,
+                }
+                if include_reasoning:
+                    kwargs["reasoning_effort"] = self.reasoning_effort
+                if use_tools:
+                    kwargs["tools"] = AGENT_TOOLS
+                    kwargs["tool_choice"] = "auto"
+
                 try:
                     response = await self.client.chat.completions.create(**kwargs)
                     if model_idx > 0:
-                        logger.info("Fallback model berhasil: %s (menggantikan %s)", model_name, self.model)
+                        logger.info("LLM berhasil lewat model cadangan '%s' (utama '%s' sibuk)", model_name, self.model)
                     return response.choices[0].message
-                except (
-                    APIConnectionError,
-                    APITimeoutError,
-                    RateLimitError,
-                    InternalServerError,
-                    APIStatusError,
-                ) as exc:
-                    status = getattr(exc, "status_code", None)
-                    is_transient = isinstance(
-                        exc,
-                        (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError),
-                    ) or (status in _RETRYABLE_STATUS_CODES)
+                except APIStatusError as exc:
+                    last_error = exc
+                    status = exc.status_code
 
-                    # Fatal client error (e.g. 401 bad key, 400 bad payload) on primary should fail fast
-                    if not is_transient and model_idx == 0 and status != 404:
+                    # If a fallback model does not accept reasoning_effort, retry it once without that param
+                    if status == 400 and include_reasoning and "reasoning" in str(exc).lower():
+                        include_reasoning = False
+                        continue
+
+                    if status in _RETRYABLE_STATUS_CODES:
+                        has_more_attempts = attempt + 1 < self.max_retries_per_model
+                        if has_more_attempts:
+                            wait = self.retry_delay_seconds * (attempt + 1)
+                            logger.warning(
+                                "Model LLM '%s' mengembalikan HTTP %s (percobaan %d/%d), coba lagi %.1fs...",
+                                model_name,
+                                status,
+                                attempt + 1,
+                                self.max_retries_per_model,
+                                wait,
+                            )
+                            if wait > 0:
+                                await asyncio.sleep(wait)
+                            continue
+
+                        if model_idx + 1 < len(models):
+                            logger.warning(
+                                "Model LLM '%s' sibuk (HTTP %s), beralih ke fallback '%s'...",
+                                model_name,
+                                status,
+                                models[model_idx + 1],
+                            )
+                            break
                         raise
 
+                    # If a fallback model itself is unavailable/not-found (404), continue to next fallback
+                    if model_idx > 0 and status == 404 and model_idx + 1 < len(models):
+                        logger.warning("Model fallback '%s' tidak ditemukan (404), lanjut model berikutnya.", model_name)
+                        break
+                    raise
+                except (APITimeoutError, APIConnectionError) as exc:
                     last_error = exc
-                    logger.warning(
-                        "LLM %s gagal (percobaan %d/%d, status=%s): %s",
-                        model_name,
-                        attempt + 1,
-                        self.max_retries_per_model,
-                        status,
-                        str(exc)[:220],
-                    )
-                    if is_transient and attempt + 1 < self.max_retries_per_model:
-                        if self.retry_base_delay > 0:
-                            await asyncio.sleep(self.retry_base_delay * (attempt + 1))
+                    if attempt + 1 < self.max_retries_per_model:
+                        if self.retry_delay_seconds > 0:
+                            await asyncio.sleep(self.retry_delay_seconds)
                         continue
-                    break
+                    if model_idx + 1 < len(models):
+                        logger.warning(
+                            "Koneksi model '%s' timeout/gagal, beralih ke fallback '%s'...",
+                            model_name,
+                            models[model_idx + 1],
+                        )
+                        break
+                    raise
 
         assert last_error is not None
         raise last_error

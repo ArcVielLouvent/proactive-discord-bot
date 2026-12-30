@@ -43,8 +43,8 @@ class ProactiveBot(commands.Bot):
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
             model=settings.llm_model,
-            reasoning_effort=settings.llm_reasoning_effort,
             fallback_models=settings.llm_fallback_models,
+            reasoning_effort=settings.llm_reasoning_effort,
         )
         self.web_search = WebSearchService(
             tavily_api_key=settings.tavily_api_key,

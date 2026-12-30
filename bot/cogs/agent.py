@@ -14,7 +14,7 @@ from discord.ext import commands
 from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file_async
 from bot.services.llm import (
     build_system_prompt,
-    format_user_friendly_llm_error,
+    format_llm_error,
     serialize_assistant_tool_message,
     split_discord_message,
 )
@@ -559,7 +559,12 @@ class AgentCog(commands.Cog):
             )
             return
 
-        logger.info("Agent dipicu oleh %s di #%s: %s", message.author, getattr(message.channel, "name", "dm"), user_text[:100])
+        logger.info(
+            "Agent dipicu oleh %s di #%s: %s",
+            message.author,
+            getattr(message.channel, "name", "dm"),
+            user_text[:100],
+        )
         try:
             async with message.channel.typing():
                 await self.run_agent(
@@ -572,7 +577,7 @@ class AgentCog(commands.Cog):
         except Exception as exc:
             logger.exception("Error saat menjalankan agent")
             try:
-                await message.reply(format_user_friendly_llm_error(exc))
+                await message.reply(format_llm_error(exc))
             except discord.HTTPException:
                 pass
 
@@ -589,7 +594,7 @@ class AgentCog(commands.Cog):
                 )
         except Exception as exc:
             logger.exception("Error pada !ask")
-            await ctx.reply(format_user_friendly_llm_error(exc))
+            await ctx.reply(format_llm_error(exc))
 
     @app_commands.command(
         name="ask",
@@ -612,7 +617,7 @@ class AgentCog(commands.Cog):
             await interaction.followup.send("Selesai ya! Balasan Yume sudah dikirim di channel.", ephemeral=True)
         except Exception as exc:
             logger.exception("Error pada /ask")
-            await interaction.followup.send(format_user_friendly_llm_error(exc), ephemeral=True)
+            await interaction.followup.send(format_llm_error(exc), ephemeral=True)
 
 
 async def setup(bot: ProactiveBot) -> None:

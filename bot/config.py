@@ -9,6 +9,8 @@ DEFAULT_SKILL_REPOS = (
     "obra/superpowers@main:skills",
 )
 
+DEFAULT_GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite",)
+
 
 def _parse_bool(value: str | None, default: bool) -> bool:
     if value is None or value.strip() == "":
@@ -61,14 +63,6 @@ def _parse_str_tuple(value: str | None, default: tuple[str, ...]) -> tuple[str, 
     return tuple(cleaned)
 
 
-def _default_fallback_models(base_url: str, primary_model: str) -> tuple[str, ...]:
-    if "generativelanguage.googleapis.com" not in (base_url or "").lower():
-        return ()
-    if primary_model.strip().lower() == "gemini-3.5-flash-lite":
-        return ("gemini-helium",)
-    return ("gemini-3.5-flash-lite",)
-
-
 @dataclass(frozen=True)
 class Settings:
     discord_token: str
@@ -77,7 +71,7 @@ class Settings:
     llm_api_key: str = ""
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     llm_model: str = "gemini-helium"
-    llm_fallback_models: tuple[str, ...] = ("gemini-3.5-flash-lite",)
+    llm_fallback_models: tuple[str, ...] = DEFAULT_GEMINI_FALLBACK_MODELS
     llm_reasoning_effort: str = ""
     skill_repos: tuple[str, ...] = DEFAULT_SKILL_REPOS
     skills_cache_dir: str = "data/skills"
@@ -107,25 +101,20 @@ class Settings:
         if load_file:
             load_dotenv()
 
-        base_url = os.getenv(
+        llm_base_url = os.getenv(
             "LLM_BASE_URL",
             "https://generativelanguage.googleapis.com/v1beta/openai/",
         ).strip()
-        primary_model = os.getenv("LLM_MODEL", "gemini-helium").strip()
-        raw_fallbacks = os.getenv("LLM_FALLBACK_MODELS")
-        fallback_models = _parse_str_tuple(
-            raw_fallbacks if (raw_fallbacks is not None and raw_fallbacks.strip() != "") else None,
-            _default_fallback_models(base_url, primary_model),
-        )
+        default_fallbacks = DEFAULT_GEMINI_FALLBACK_MODELS if "googleapis.com" in llm_base_url.lower() else ()
 
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
             bot_name=os.getenv("BOT_NAME", "Yume").strip() or "Yume",
             command_prefix=os.getenv("COMMAND_PREFIX", "!").strip() or "!",
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
-            llm_base_url=base_url,
-            llm_model=primary_model,
-            llm_fallback_models=fallback_models,
+            llm_base_url=llm_base_url,
+            llm_model=os.getenv("LLM_MODEL", "gemini-helium").strip(),
+            llm_fallback_models=_parse_str_tuple(os.getenv("LLM_FALLBACK_MODELS"), default_fallbacks),
             llm_reasoning_effort=os.getenv("LLM_REASONING_EFFORT", "").strip().lower(),
             skill_repos=_parse_str_tuple(os.getenv("SKILL_REPOS"), DEFAULT_SKILL_REPOS),
             skills_cache_dir=os.getenv("SKILLS_CACHE_DIR", "data/skills").strip() or "data/skills",
