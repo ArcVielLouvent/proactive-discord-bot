@@ -55,8 +55,8 @@ def test_agent_tools_schema_integrity() -> None:
         "sync_skills",
         "search_images",
         "display_web_images",
-        "create_study_card",
         "edit_channel",
+        "render_learning_card",
     }.issubset(names)
 
 

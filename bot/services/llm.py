@@ -27,37 +27,33 @@ SYSTEM_PROMPT = (
     "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
     "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
     "- Saat menolak aksi karena izin kurang atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
-    "Aturan Sistem Skill, Pembelajaran Terstruktur, Gambar Web, Desain Visual & Manajemen Server (WAJIB DIPATUHI):\n"
+    "Aturan Sistem Skill, Pembelajaran Terstruktur, Gambar Web, Desain Visual & Server (WAJIB DIPATUHI):\n"
     "1. SKILL-FIRST: Jika skill yang relevan sudah dimuat otomatis di bagian bawah prompt (termasuk "
-    "`structured-learning`, `pdf`, `docx`, `pptx`, `xlsx`, `theme-factory`, dll.), WAJIB ikuti "
-    "standar kualitas, desain, dan struktur dari skill tersebut. Jika butuh skill lain dari Daftar Skill, "
-    "panggil `load_skill` terlebih dahulu.\n"
-    "2. PEMBELAJARAN TERSTRUKTUR & KARTU VISUAL (`structured-learning` + `create_study_card`):\n"
-    "   - Saat user minta diajari bahasa (mis. Bahasa Jepang / Kanji / Hiragana / Katakana), coding, "
-    "atau topik apa pun, JANGAN beri daftar salam/kosakata generik yang dangkal.\n"
-    "   - Berikan roadmap singkat + Pelajaran 1 terstruktur + panduan penulisan/urutan coretan bila aksara + "
-    "mini latihan (2–3 soal).\n"
-    "   - Saat membahas aksara (Kanji, Hiragana, Katakana, Hangul) atau konsep inti, WAJIB panggil "
-    "`create_study_card` agar gambar kartu belajar/Kanji otomatis terlampir di balasanmu!\n"
+    "`structured-learning`, `pdf`, `docx`, `pptx`, `xlsx`, dll.), WAJIB ikuti standar dan struktur skill tersebut.\n"
+    "2. MENGAJAR & BELAJAR TERSTRUKTUR (ANTI-DUMP):\n"
+    "   - Saat user meminta diajarkan sesuatu (mis. Bahasa Jepang, Kanji/Hiragana/Katakana, coding, dll.), "
+    "JANGAN cuma membuang daftar kosakata acak (seperti sekadar 'Konnichiwa, Ohayou').\n"
+    "   - Berikan peta kurikulum bertahap singkat, fokus ke 1 modul konkret, jelaskan konsep & cara penulisan, "
+    "WAJIB panggil `render_learning_card` untuk menampilkan kartu visual aksara/Kanji (kotak latihan menulis, "
+    "bacaan, arti, radikal, jumlah & tips guratan, contoh kata) atau ringkasan konsep, lalu akhiri dengan 2–3 soal latihan.\n"
     "3. MENAMPILKAN GAMBAR DARI WEB LANGSUNG DI CHAT DISCORD:\n"
-    "   - Saat user meminta mencari, menampilkan, atau mengirim gambar/foto dari web di chat "
-    "(termasuk karakter game/anime seperti FGO, Arknights, Genshin, Fandom Wiki), WAJIB panggil "
-    "`display_web_images` dengan query spesifik berbahasa Inggris yang menyertakan judul game/anime "
-    "(mis. `'Taigong Wang Fate Grand Order FGO fandom'`).\n"
+    "   - Saat user meminta mencari/menampilkan gambar atau ilustrasi karakter (mis. 'Taigong Wang FGO', "
+    "'tampilkan gambar Borobudur'), WAJIB panggil `display_web_images`!\n"
+    "   - Jika karakter berasal dari game/anime tertentu (mis. FGO, Genshin, Arknights, Blue Archive, Wuthering Waves), "
+    "sertakan nama franchise/wiki-nya di `query` (mis. `'Taigong Wang FGO'`) atau isi `wiki_domain` (mis. `'fategrandorder.fandom.com'`) "
+    "agar yang tampil adalah ilustrasi game/anime-nya, bukan lukisan sejarah Wikipedia.\n"
     "   - JANGAN pernah menulis sintaks Markdown `![alt](url)` di chat Discord.\n"
     "4. DESAIN MENARIK & GAMBAR NYATA DALAM DOKUMEN (ANTI-POLOS):\n"
-    "   - JANGAN pernah membuat PDF/DOCX/PPTX berupa teks polos atau dump Markdown mentah.\n"
-    "   - Panggil `search_images` dulu bila butuh foto, lalu gunakan `html_content` HTML+CSS penuh untuk `.pdf`/`.html`, "
-    "`theme` (`ocean`, `midnight`, `emerald`, `editorial`, `rose`, `minimal`), `subtitle`, `images`, `charts`, "
-    "`slides` (untuk `.pptx`), dan `sheets` (untuk `.xlsx`).\n"
+    "   - Untuk `.pdf`, UTAMAKAN mengisi `html_content` dengan HTML+CSS modern lengkap + `<img src=\"...\">` "
+    "dari `search_images` + `charts` bila ada data angka.\n"
+    "   - Untuk `.pptx`, `.docx`, `.xlsx`, gunakan struktur lengkap (`slides`, `sheets`, `theme`, `images`, `charts`).\n"
     "5. MANAJEMEN CHANNEL & MODERASI:\n"
-    "   - Jika user minta **mengedit, rename, mengubah topik, slowmode, atau memindahkan kategori channel** "
-    "yang sudah ada, WAJIB panggil **`edit_channel`** — JANGAN pernah membuat channel baru dengan `create_channel`!\n"
-    "   - Jika user minta membuat channel baru, panggil `create_channel` (otomatis masuk ke kategori/group yang sesuai "
-    "jika `category_name` tidak disebut).\n"
-    "   - Jangan pernah berpura-pura aksi server sudah selesai sebelum tool berjalan.\n"
-    "6. Musik: jika user memberi URL langsung, isi `raw_url`. Jika NLP, ekstrak `artist` dan `track` resmi "
-    "seakurat mungkin. Set `ambiguous=true` jika permintaan sangat samar.\n"
+    "   - Gunakan `edit_channel` untuk mengubah nama, topik, slowmode, NSFW, atau memindahkan channel ke kategori/grup lain "
+    "— JANGAN pernah memakai `create_channel` kalau user meminta **mengedit/mengubah/memindahkan** channel yang sudah ada!\n"
+    "   - Gunakan `create_channel` hanya untuk membuat channel baru (isi `category_name` jika user menyebut grup/kategori).\n"
+    "   - Jangan pernah berpura-pura aksi sudah selesai sebelum tool berjalan.\n"
+    "6. Musik: jika user memberi URL langsung, isi `raw_url`. Jika NLP, ekstrak `artist` dan `track` resmi. "
+    "Set `ambiguous=true` jika permintaan sangat samar.\n"
     "7. Web Search: untuk info terkini, gunakan `web_search` lalu `read_webpage` bila butuh ringkasan mendalam.\n"
     "8. Jangan mengarang fakta atau URL gambar palsu."
 )
@@ -97,14 +93,14 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "load_skill",
             "description": (
                 "Memuat instruksi lengkap (SKILL.md) dari sebuah skill sebelum mengeksekusi tugas "
-                "pembelajaran, pembuatan dokumen, desain, komunikasi, atau engineering."
+                "mengajar/belajar, pembuatan dokumen, desain, komunikasi, atau engineering."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "skill_name": {
                         "type": "string",
-                        "description": "Nama atau skill_id yang ingin dimuat (mis. 'structured-learning', 'docx', 'pdf').",
+                        "description": "Nama atau skill_id yang ingin dimuat (mis. 'structured-learning', 'docx', 'pptx', 'pdf').",
                     },
                 },
                 "required": ["skill_name"],
@@ -140,6 +136,63 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "render_learning_card",
+            "description": (
+                "Membuat gambar kartu belajar visual (PNG beresolusi tinggi) dan melampirkannya pada balasan pelajaran "
+                "Yume di Discord. Sangat cocok untuk belajar aksara (Kanji, Hiragana, Katakana, Hanzi, Hangul) dengan "
+                "kotak grid latihan menulis 4-kuadran, bacaan, arti, radikal, jumlah & tips guratan, maupun kartu ringkasan konsep."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Judul kartu belajar (mis. 'Hiragana Dasar: Vokal あ-お' atau 'Kanji Alam JLPT N5').",
+                    },
+                    "level": {
+                        "type": "string",
+                        "description": "Label level/modul (mis. 'JLPT N5 • Modul 1/5').",
+                    },
+                    "card_type": {
+                        "type": "string",
+                        "enum": ["script", "study"],
+                        "description": "'script' untuk kartu aksara/Kanji/Kana dengan kotak latihan tulis; 'study' untuk kartu konsep/rumus.",
+                        "default": "script",
+                    },
+                    "items": {
+                        "type": "array",
+                        "description": "Daftar 1–4 karakter aksara/Kanji (khusus card_type='script').",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "character": {"type": "string", "description": "Karakter aksara (mis. '日', '水', 'あ')."},
+                                "reading": {"type": "string", "description": "Cara baca (mis. 'On: ニチ / Kun: ひ, か')."},
+                                "meaning": {"type": "string", "description": "Arti singkat (mis. 'Matahari / Hari')."},
+                                "strokes": {"type": "string", "description": "Jumlah guratan (mis. '4')."},
+                                "radical": {"type": "string", "description": "Radikal/komponen penyusun (mis. '日 (matahari)')."},
+                                "stroke_tips": {"type": "string", "description": "Panduan urutan guratan singkat (kiri->atas-kanan->tengah->tutup)."},
+                                "example": {"type": "string", "description": "Contoh kata (mis. '日本 (にほん) = Jepang')."},
+                            },
+                            "required": ["character", "reading", "meaning"],
+                        },
+                    },
+                    "summary_points": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Daftar 3–6 poin ringkas konsep/rumus (khusus card_type='study').",
+                    },
+                    "example": {
+                        "type": "string",
+                        "description": "Contoh kalimat/penerapan utama untuk kotak highlight (khusus card_type='study').",
+                    },
+                },
+                "required": ["title", "card_type"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_search",
             "description": "Mencari informasi terbaru dari internet/website.",
             "parameters": {
@@ -161,7 +214,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "search_images",
             "description": (
-                "Mencari URL gambar publik berkualitas di web (DuckDuckGo / Fandom Wiki / Web / Wikimedia / Openverse) "
+                "Mencari URL gambar publik berkualitas di web (Fandom/MediaWiki, DuckDuckGo, Wikimedia, Openverse, Wikipedia) "
                 "untuk disisipkan ke dokumen PDF, DOCX, PPTX, atau HTML."
             ),
             "parameters": {
@@ -169,7 +222,11 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Kata kunci visual yang jelas (mis. 'Taigong Wang Fate Grand Order fandom').",
+                        "description": "Kata kunci visual yang jelas (mis. 'Taigong Wang FGO' atau 'solar energy plant').",
+                    },
+                    "wiki_domain": {
+                        "type": "string",
+                        "description": "Domain wiki opsional jika mencari ilustrasi game/anime spesifik (mis. 'fategrandorder.fandom.com').",
                     },
                     "max_results": {
                         "type": "integer",
@@ -186,16 +243,20 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "display_web_images",
             "description": (
-                "Mengunduh gambar dari web (DuckDuckGo, Fandom Wiki, halaman web, Wikimedia, Openverse) "
-                "berdasarkan `query` atau daftar `image_urls`, lalu menampilkannya langsung di chat Discord "
-                "sebagai attachment Embed asli."
+                "Mengunduh gambar dari web (berdasarkan pencarian `query`, opsional `wiki_domain` seperti "
+                "'fategrandorder.fandom.com', atau daftar `image_urls` langsung) lalu menampilkannya langsung "
+                "di chat Discord sebagai attachment Embed agar selalu muncul."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Kata kunci gambar spesifik (sertakan judul game/anime bila karakter, mis. 'Taigong Wang FGO fandom').",
+                        "description": "Kata kunci gambar yang dicari (mis. 'Taigong Wang FGO', 'Gunung Bromo').",
+                    },
+                    "wiki_domain": {
+                        "type": "string",
+                        "description": "Domain Fandom/Wiki opsional untuk karakter game/anime (mis. 'fategrandorder.fandom.com').",
                     },
                     "image_urls": {
                         "type": "array",
@@ -216,64 +277,6 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_study_card",
-            "description": (
-                "Membuat gambar kartu belajar / kartu Kanji/Hiragana/Katakana visual (lengkap dengan kotak "
-                "panduan penulisan, cara baca, urutan coretan, dan contoh) untuk otomatis dilampirkan bersama "
-                "penjelasan belajar terstruktur di Discord."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "card_type": {
-                        "type": "string",
-                        "enum": ["character", "concept"],
-                        "description": "Gunakan 'character' untuk Kanji/Hiragana/Katakana/aksara, atau 'concept' untuk rangkuman materi.",
-                        "default": "character",
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Judul kartu belajar (mis. 'Kanji N5 — Matahari / Hari').",
-                    },
-                    "character": {
-                        "type": "string",
-                        "description": "Karakter aksara utama (khusus card_type='character', mis. '日', 'あ', '水').",
-                    },
-                    "meaning": {
-                        "type": "string",
-                        "description": "Arti karakter atau ringkasan singkat konsep.",
-                    },
-                    "readings": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Daftar cara baca (mis. ['Onyomi: ニチ (nichi)', 'Kunyomi: ひ (hi)']).",
-                    },
-                    "strokes": {
-                        "type": "string",
-                        "description": "Jumlah coretan & panduan singkat urutan penulisan (stroke order).",
-                    },
-                    "examples": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Daftar contoh kata/kalimat beserta arti.",
-                    },
-                    "points": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Daftar poin inti (khusus card_type='concept').",
-                    },
-                    "tip": {
-                        "type": "string",
-                        "description": "Tips mnemonik atau catatan belajar singkat.",
-                    },
-                },
-                "required": ["title", "meaning"],
             },
         },
     },
@@ -509,14 +512,14 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "create_channel",
             "description": (
-                "Membuat text channel, voice channel, atau category baru "
+                "Membuat text channel, voice channel, atau category BARU "
                 "(memerlukan izin Manage Channels + konfirmasi tombol). "
-                "Jika category_name kosong, otomatis dimasukkan ke kategori/group yang sesuai."
+                "Jika `category_name` dikosongkan, otomatis masuk ke kategori channel saat ini / kategori Text/Voice Channels."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Nama channel/category."},
+                    "name": {"type": "string", "description": "Nama channel/category baru."},
                     "channel_type": {
                         "type": "string",
                         "enum": ["text", "voice", "category"],
@@ -524,7 +527,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     },
                     "category_name": {
                         "type": "string",
-                        "description": "Nama kategori/group tujuan (opsional; isi 'none' jika memang ingin di luar kategori).",
+                        "description": "Nama kategori/grup tujuan (opsional; isi 'none' jika memang ingin tanpa kategori).",
                     },
                     "topic": {"type": "string", "description": "Topik text channel (opsional)."},
                 },
@@ -537,29 +540,30 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "edit_channel",
             "description": (
-                "Mengedit channel yang sudah ada: ganti nama, ubah topik, pindahkan ke kategori/group tertentu, "
-                "atau ubah slowmode (memerlukan izin Manage Channels + konfirmasi tombol). "
-                "WAJIB gunakan ini untuk mengedit channel, jangan gunakan create_channel."
+                "Mengedit channel yang SUDAH ADA: mengubah nama, topik, memindahkan ke kategori/grup lain, "
+                "mengatur slowmode, atau NSFW (memerlukan izin Manage Channels + konfirmasi tombol). "
+                "WAJIB gunakan tool ini (bukan create_channel) jika user ingin mengedit/rename/memindahkan channel."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "channel_name_or_id": {
                         "type": "string",
-                        "description": "Nama, mention (<#id>), ID channel yang akan diedit, atau 'current' untuk channel saat ini.",
+                        "description": "Nama, mention (<#id>), atau ID channel yang akan diedit. Kosongkan atau isi 'current' untuk channel saat ini.",
                     },
                     "new_name": {"type": "string", "description": "Nama baru channel (opsional)."},
-                    "topic": {"type": "string", "description": "Topik/deskripsi baru text channel (opsional)."},
+                    "new_topic": {"type": "string", "description": "Topik/deskripsi baru text channel (opsional)."},
                     "category_name": {
                         "type": "string",
-                        "description": "Nama kategori/group tujuan untuk memindahkan channel (atau 'none' untuk tanpa kategori).",
+                        "description": "Nama kategori/grup tujuan untuk memindahkan channel (isi 'none' untuk melepas dari kategori).",
                     },
                     "slowmode_delay": {
                         "type": "integer",
-                        "description": "Durasi slowmode dalam detik (0-21600, opsional).",
+                        "description": "Durasi slowmode dalam detik (0-21600, khusus text channel).",
                     },
+                    "nsfw": {"type": "boolean", "description": "Status NSFW channel (khusus text channel)."},
                 },
-                "required": ["channel_name_or_id"],
+                "required": [],
             },
         },
     },
