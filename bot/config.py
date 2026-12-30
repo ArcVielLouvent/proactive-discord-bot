@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
+
+
+def _parse_bool(value: str | None, default: bool) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_int(value: str | None, default: int) -> int:
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return int(value.strip())
+    except ValueError:
+        return default
+
+
+def _parse_optional_int(value: str | None) -> int | None:
+    if value is None or value.strip() == "":
+        return None
+    try:
+        return int(value.strip())
+    except ValueError:
+        return None
+
+
+def _parse_int_tuple(value: str | None) -> tuple[int, ...]:
+    if value is None or value.strip() == "":
+        return ()
+    result: list[int] = []
+    for part in value.split(","):
+        cleaned = part.strip()
+        if cleaned.isdigit():
+            result.append(int(cleaned))
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class Settings:
+    discord_token: str
+    command_prefix: str = "!"
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.groq.com/openai/v1"
+    llm_model: str = "llama-3.3-70b-versatile"
+    tavily_api_key: str = ""
+    brave_api_key: str = ""
+    lavalink_uri: str = "http://localhost:2333"
+    lavalink_password: str = "youshallnotpass"
+    proactive_automod_enabled: bool = True
+    proactive_help_channel_ids: tuple[int, ...] = ()
+    proactive_help_delay_seconds: int = 900
+    audit_log_channel_id: int | None = None
+    max_tool_iterations: int = 4
+    memory_window_size: int = 10
+
+    @classmethod
+    def from_env(cls, *, load_file: bool = True) -> Settings:
+        if load_file:
+            load_dotenv()
+
+        return cls(
+            discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
+            command_prefix=os.getenv("COMMAND_PREFIX", "!").strip() or "!",
+            llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
+            llm_base_url=os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip(),
+            llm_model=os.getenv("LLM_MODEL", "llama-3.3-70b-versatile").strip(),
+            tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
+            brave_api_key=os.getenv("BRAVE_API_KEY", "").strip(),
+            lavalink_uri=os.getenv("LAVALINK_URI", "http://localhost:2333").strip(),
+            lavalink_password=os.getenv("LAVALINK_PASSWORD", "youshallnotpass").strip(),
+            proactive_automod_enabled=_parse_bool(os.getenv("PROACTIVE_AUTOMOD_ENABLED"), True),
+            proactive_help_channel_ids=_parse_int_tuple(os.getenv("PROACTIVE_HELP_CHANNEL_IDS")),
+            proactive_help_delay_seconds=max(30, _parse_int(os.getenv("PROACTIVE_HELP_DELAY_SECONDS"), 900)),
+            audit_log_channel_id=_parse_optional_int(os.getenv("AUDIT_LOG_CHANNEL_ID")),
+            max_tool_iterations=max(1, min(8, _parse_int(os.getenv("MAX_TOOL_ITERATIONS"), 4))),
+            memory_window_size=max(2, min(30, _parse_int(os.getenv("MEMORY_WINDOW_SIZE"), 10))),
+        )
+
+    def validate_runtime(self) -> None:
+        missing: list[str] = []
+        if not self.discord_token:
+            missing.append("DISCORD_TOKEN")
+        if not self.llm_api_key:
+            missing.append("LLM_API_KEY")
+        if missing:
+            raise RuntimeError(
+                f"Variabel environment wajib belum diisi: {', '.join(missing)}. "
+                "Salin .env.example menjadi .env lalu lengkapi kredensialnya."
+            )
