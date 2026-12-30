@@ -14,6 +14,7 @@ from discord.ext import commands
 from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file_async
 from bot.services.llm import (
     build_system_prompt,
+    format_user_friendly_llm_error,
     serialize_assistant_tool_message,
     split_discord_message,
 )
@@ -211,7 +212,6 @@ class AgentCog(commands.Cog):
             logger.info("Yume memilih [PASS] (diam) di #%s", channel_name)
             return None
 
-        # Strip accidental speaker prefix if LLM mimics transcript format (e.g. "Yume: ...")
         cleaned_reply = re.sub(
             rf"^(?:\[?{re.escape(bot_name)}\]?\s*:\s*)",
             "",
@@ -247,7 +247,6 @@ class AgentCog(commands.Cog):
         channel_id = getattr(channel, "id", 0)
         history = self.bot.memory.get(channel_id)
 
-        # Auto-detect & preload relevant GitHub skills so the LLM always applies them
         active_skills: list[str] = self.bot.skills.detect_relevant_skills(user_text, max_skills=2)
         preloaded_prompt = self.bot.skills.build_preloaded_skills_prompt(active_skills) if active_skills else ""
         if active_skills:
@@ -573,7 +572,7 @@ class AgentCog(commands.Cog):
         except Exception as exc:
             logger.exception("Error saat menjalankan agent")
             try:
-                await message.reply(f"Maaf ya, ada kendala waktu aku memproses permintaanmu: `{exc}`")
+                await message.reply(format_user_friendly_llm_error(exc))
             except discord.HTTPException:
                 pass
 
@@ -590,7 +589,7 @@ class AgentCog(commands.Cog):
                 )
         except Exception as exc:
             logger.exception("Error pada !ask")
-            await ctx.reply(f"Maaf ya, ada kendala: `{exc}`")
+            await ctx.reply(format_user_friendly_llm_error(exc))
 
     @app_commands.command(
         name="ask",
@@ -613,7 +612,7 @@ class AgentCog(commands.Cog):
             await interaction.followup.send("Selesai ya! Balasan Yume sudah dikirim di channel.", ephemeral=True)
         except Exception as exc:
             logger.exception("Error pada /ask")
-            await interaction.followup.send(f"Maaf ya, ada kendala: `{exc}`", ephemeral=True)
+            await interaction.followup.send(format_user_friendly_llm_error(exc), ephemeral=True)
 
 
 async def setup(bot: ProactiveBot) -> None:

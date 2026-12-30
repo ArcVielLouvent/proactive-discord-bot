@@ -44,6 +44,7 @@ class ProactiveBot(commands.Bot):
             base_url=settings.llm_base_url,
             model=settings.llm_model,
             reasoning_effort=settings.llm_reasoning_effort,
+            fallback_models=settings.llm_fallback_models,
         )
         self.web_search = WebSearchService(
             tavily_api_key=settings.tavily_api_key,
@@ -102,11 +103,13 @@ class ProactiveBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
         if self.user:
             logger.info(
-                "%s aktif sebagai %s (ID: %s) di %d server",
+                "%s aktif sebagai %s (ID: %s) di %d server (LLM: %s, fallback: %s)",
                 self.settings.bot_name,
                 self.user,
                 self.user.id,
                 len(self.guilds),
+                self.settings.llm_model,
+                ", ".join(self.settings.llm_fallback_models) or "-",
             )
         if not self._guild_synced:
             self._guild_synced = True
