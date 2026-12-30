@@ -43,22 +43,21 @@ _SKILL_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "ajari",
             "ajarkan",
             "belajar",
-            "les ",
-            "kursus",
+            "bimbing",
             "kurikulum",
-            "materi ",
-            "pelajaran",
             "bahasa jepang",
             "kanji",
             "hiragana",
             "katakana",
             "jlpt",
-            "hangul",
             "aksara",
+            "cara menulis",
+            "cara nulis",
+            "stroke order",
+            "latihan bahasa",
+            "guide belajar",
             "teach me",
-            "tutor",
-            "study plan",
-            "latihan soal",
+            "learn japanese",
         ),
     ),
     ("pdf", (".pdf", " pdf", "pdf ", "laporan", "makalah", "ebook", "e-book", "brosur", "modul", "dokumen riset")),
@@ -446,10 +445,10 @@ class SkillRegistry:
             f"Sumber: {skill.source_repo} ({skill.source_url})\n"
             f"Deskripsi: {description}\n"
             f"File pendukung tersedia (`read_skill_resource`): {resource_block}\n"
-            f"Adaptasi Eksekusi Yume (PENTING): Terapkan standar desain, tipografi, struktur, dan kualitas dari "
-            f"skill ini menggunakan tool yang sesuai (`create_study_card` untuk kartu Kanji/aksara/konsep, "
-            f"`search_images`/`display_web_images` untuk gambar web, dan `generate_file` dengan `html_content` "
-            f"HTML+CSS penuh untuk `.pdf`/`.html`, `theme`, `images`, `charts`, `slides`, `sheets`).\n\n"
+            f"Adaptasi Eksekusi Yume (PENTING): Terapkan standar kualitas dari skill ini dengan tool Yume: "
+            f"`render_learning_card` (untuk kartu visual aksara/Kanji/belajar), `search_images` / "
+            f"`display_web_images` (untuk gambar web), dan `generate_file` (dengan `html_content` HTML+CSS penuh "
+            f"untuk `.pdf`/`.html`, `theme`, `images`, `charts`, `slides`, `sheets`).\n\n"
             f"---\n{body_trimmed}"
         )
 

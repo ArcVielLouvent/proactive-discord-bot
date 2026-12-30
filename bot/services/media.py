@@ -31,7 +31,6 @@ _IMAGE_ACCEPT = "image/jpeg,image/png,image/webp,image/gif;q=0.8,*/*;q=0.5"
 _REGULAR_FONTS = (
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
     "C:/Windows/Fonts/arial.ttf",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
 )
@@ -39,7 +38,6 @@ _REGULAR_FONTS = (
 _BOLD_FONTS = (
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
     "C:/Windows/Fonts/arialbd.ttf",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
 )
@@ -49,8 +47,10 @@ _CJK_FONTS = (
     "/usr/share/fonts/truetype/ipafont-gothic/ipag.ttf",
     "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "C:/Windows/Fonts/meiryo.ttc",
     "C:/Windows/Fonts/msgothic.ttc",
+    "C:/Windows/Fonts/YuGothM.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
 )
 
@@ -72,8 +72,8 @@ class FetchedImage:
         return f"data:{self.mime_type};base64,{encoded}"
 
 
-def _load_font(size: int, *, bold: bool = False, cjk: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = (_CJK_FONTS + _REGULAR_FONTS) if cjk else (_BOLD_FONTS if bold else _REGULAR_FONTS)
+def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = _BOLD_FONTS if bold else _REGULAR_FONTS
     for path in candidates:
         if os.path.isfile(path):
             try:
@@ -81,6 +81,17 @@ def _load_font(size: int, *, bold: bool = False, cjk: bool = False) -> ImageFont
             except OSError:
                 continue
     return ImageFont.load_default()
+
+
+def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load a Japanese/CJK-capable font (IPA Gothic / Noto CJK) for crisp Kanji & Kana cards."""
+    for path in _CJK_FONTS:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return _load_font(size, bold=False)
 
 
 def normalize_image_bytes(raw_bytes: bytes, max_dim: int = _MAX_IMAGE_DIM) -> tuple[bytes, str, int, int]:
@@ -117,9 +128,7 @@ def _build_header_profiles(url: str) -> list[dict[str, str]]:
     origin_referer = f"{parsed.scheme}://{parsed.netloc}/" if parsed.netloc else ""
     wiki_headers = {"User-Agent": WIKIMEDIA_USER_AGENT, "Accept": _IMAGE_ACCEPT}
     browser_headers = {"User-Agent": _BROWSER_UA, "Accept": _IMAGE_ACCEPT}
-    if "static.wikia.nocookie.net" in (parsed.hostname or "").lower():
-        browser_headers["Referer"] = "https://fandom.com/"
-    elif origin_referer:
+    if origin_referer:
         browser_headers["Referer"] = origin_referer
     plain_browser = {"User-Agent": _BROWSER_UA, "Accept": _IMAGE_ACCEPT}
 
@@ -151,7 +160,7 @@ async def _get_with_safe_redirects(
 
 
 async def fetch_image(url: str, *, timeout: float = 12.0) -> FetchedImage | None:
-    """Safely download and normalize a public web image (SSRF-protected, Wikimedia & Fandom resilient)."""
+    """Safely download and normalize a public web image (SSRF-protected, Wikimedia, Fandom & hotlink resilient)."""
     clean_url = html_lib.unescape((url or "").strip())
     if not clean_url:
         return None
@@ -237,151 +246,205 @@ def _coerce_float(val: Any) -> float:
         return 0.0
 
 
-def render_study_card_png(
+def _draw_dashed_line(
+    draw: ImageDraw.ImageDraw,
+    start: tuple[int, int],
+    end: tuple[int, int],
     *,
-    card_type: str = "character",
-    title: str = "Kartu Belajar",
-    character: str = "",
-    meaning: str = "",
-    readings: list[str] | None = None,
-    strokes: str = "",
-    examples: list[str] | None = None,
-    points: list[str] | None = None,
-    tip: str = "",
-    theme_primary: str = "#0F172A",
-    theme_accent: str = "#38BDF8",
+    fill: tuple[int, int, int],
+    width: int = 2,
+    dash: int = 12,
+    gap: int = 10,
+) -> None:
+    x0, y0 = start
+    x1, y1 = end
+    dx, dy = x1 - x0, y1 - y0
+    dist = math.hypot(dx, dy)
+    if dist <= 0:
+        return
+    ux, uy = dx / dist, dy / dist
+    pos = 0.0
+    while pos < dist:
+        seg_end = min(pos + dash, dist)
+        draw.line(
+            [(int(x0 + ux * pos), int(y0 + uy * pos)), (int(x0 + ux * seg_end), int(y0 + uy * seg_end))],
+            fill=fill,
+            width=width,
+        )
+        pos += dash + gap
+
+
+def render_learning_card_png(
+    *,
+    title: str,
+    level: str = "",
+    card_type: str = "script",
+    items: list[dict[str, Any]] | None = None,
+    summary_points: list[str] | None = None,
+    example: str = "",
 ) -> bytes:
-    """Render a crisp visual study/Kanji flashcard PNG (with stroke-practice grid for CJK characters)."""
-    w, h = 1280, 740
-    bg = (15, 23, 42)
-    panel_bg = (30, 41, 59)
-    border_c = (51, 65, 85)
-    ink = (248, 250, 252)
-    muted = (148, 163, 184)
-    accent = _hex_to_rgb(theme_accent)
+    """Render a crisp, high-DPI study/script flashcard (Kanji/Kana with 4-quadrant practice box or concept sheet)."""
+    mode = (card_type or "script").strip().lower()
+    clean_items = [it for it in (items or []) if isinstance(it, dict)][:4]
+
+    # Colors (clean dark-ink Japanese-minimalist card palette)
+    bg = (248, 250, 252)
+    card_bg = (255, 255, 255)
+    header_bg = (15, 23, 42)
+    accent = (14, 165, 233)
+    ink = (15, 23, 42)
+    muted = (71, 85, 105)
+    border = (203, 213, 225)
+    grid_line = (226, 232, 240)
+    pill_bg = (224, 242, 254)
+    pill_fg = (3, 105, 161)
+
+    if mode == "script" and clean_items:
+        row_h = 380
+        header_h = 150
+        pad = 44
+        w = 1500
+        h = header_h + pad + len(clean_items) * (row_h + 28) + 32
+
+        img = Image.new("RGB", (w, h), bg)
+        draw = ImageDraw.Draw(img)
+
+        # Top header banner
+        draw.rectangle([0, 0, w, header_h], fill=header_bg)
+        draw.rectangle([0, header_h - 8, w, header_h], fill=accent)
+
+        title_font = _load_cjk_font(46)
+        badge_font = _load_font(24, bold=True)
+        glyph_font = _load_cjk_font(190)
+        label_font = _load_font(22, bold=True)
+        body_font = _load_cjk_font(27)
+        small_font = _load_cjk_font(23)
+
+        draw.text((52, 34), (title or "Kartu Belajar Aksara")[:56], fill=(255, 255, 255), font=title_font)
+        badge_text = (level or "Panduan Penulisan & Bacaan").strip()[:48]
+        draw.text((54, 96), badge_text, fill=(186, 230, 253), font=badge_font)
+
+        y = header_h + pad
+        for item in clean_items:
+            char = str(item.get("character") or item.get("char") or "?").strip()[:4]
+            reading = str(item.get("reading") or "").strip()
+            meaning = str(item.get("meaning") or "").strip()
+            strokes = str(item.get("strokes") or "").strip()
+            radical = str(item.get("radical") or "").strip()
+            stroke_tips = str(item.get("stroke_tips") or item.get("writing_tips") or "").strip()
+            vocab = str(item.get("example") or item.get("vocab") or "").strip()
+
+            # Card container
+            draw.rounded_rectangle([pad, y, w - pad, y + row_h], radius=22, fill=card_bg, outline=border, width=3)
+
+            # Left 4-quadrant Japanese writing practice box (genkouyoushi)
+            box_size = 290
+            bx0 = pad + 38
+            by0 = y + (row_h - box_size) // 2
+            bx1 = bx0 + box_size
+            by1 = by0 + box_size
+            draw.rounded_rectangle([bx0, by0, bx1, by1], radius=14, fill=(252, 253, 255), outline=(148, 163, 184), width=3)
+            _draw_dashed_line(draw, ((bx0 + bx1) // 2, by0 + 6), ((bx0 + bx1) // 2, by1 - 6), fill=grid_line, width=3)
+            _draw_dashed_line(draw, (bx0 + 6, (by0 + by1) // 2), (bx1 - 6, (by0 + by1) // 2), fill=grid_line, width=3)
+
+            # Center the glyph inside the practice box
+            use_glyph_font = glyph_font if len(char) <= 1 else _load_cjk_font(120 if len(char) == 2 else 84)
+            bbox = draw.textbbox((0, 0), char, font=use_glyph_font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            gx = bx0 + (box_size - tw) // 2 - bbox[0]
+            gy = by0 + (box_size - th) // 2 - bbox[1]
+            draw.text((gx, gy), char, fill=ink, font=use_glyph_font)
+
+            # Right details panel
+            rx = bx1 + 44
+            ry = y + 28
+            meta_badges: list[str] = []
+            if strokes:
+                meta_badges.append(f"{strokes} guratan" if strokes.isdigit() else strokes)
+            if radical:
+                meta_badges.append(f"Radikal: {radical}")
+
+            if meaning:
+                draw.text((rx, ry), meaning[:48], fill=ink, font=_load_cjk_font(34))
+                ry += 50
+
+            if reading:
+                draw.text((rx, ry), f"Bacaan: {reading[:65]}", fill=pill_fg, font=body_font)
+                ry += 44
+
+            if meta_badges:
+                badge_line = "   |   ".join(meta_badges)[:75]
+                draw.rounded_rectangle([rx, ry, min(w - pad - 30, rx + len(badge_line) * 14 + 34), ry + 40], radius=10, fill=pill_bg)
+                draw.text((rx + 14, ry + 7), badge_line, fill=pill_fg, font=label_font)
+                ry += 54
+
+            if stroke_tips:
+                wrapped_tips = textwrap.wrap(f"Cara tulis: {stroke_tips}", width=58)[:2]
+                for ln in wrapped_tips:
+                    draw.text((rx, ry), ln, fill=muted, font=small_font)
+                    ry += 34
+
+            if vocab:
+                wrapped_vocab = textwrap.wrap(f"Contoh: {vocab}", width=58)[:2]
+                for ln in wrapped_vocab:
+                    draw.text((rx, ry), ln, fill=ink, font=small_font)
+                    ry += 34
+
+            y += row_h + 28
+
+        final_w = 900
+        final_h = int(h * (final_w / w))
+        final = img.resize((final_w, final_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        final.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+    # General Concept / Study Cheat-Sheet Card
+    points = [str(p).strip() for p in (summary_points or []) if str(p).strip()][:6]
+    if not points and clean_items:
+        for it in clean_items:
+            parts = [str(it.get(k) or "").strip() for k in ("character", "reading", "meaning") if it.get(k)]
+            if parts:
+                points.append(" — ".join(parts))
+    if not points:
+        points = ["Ikuti langkah belajar bertahap dan praktikkan setiap contoh."]
+
+    w = 1500
+    header_h = 155
+    body_lines: list[str] = []
+    for p in points:
+        body_lines.extend(textwrap.wrap(f"• {p}", width=66)[:2])
+    ex_lines = textwrap.wrap(example.strip(), width=64)[:3] if example.strip() else []
+    h = header_h + 70 + len(body_lines) * 44 + (len(ex_lines) * 40 + 70 if ex_lines else 0) + 50
 
     img = Image.new("RGB", (w, h), bg)
     draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, w, header_h], fill=header_bg)
+    draw.rectangle([0, header_h - 8, w, header_h], fill=accent)
 
-    # Outer frame & top accent bar
-    draw.rounded_rectangle([18, 18, w - 18, h - 18], radius=24, fill=bg, outline=border_c, width=3)
-    draw.rectangle([18, 18, w - 18, 30], fill=accent)
+    draw.text((52, 34), (title or "Ringkasan Materi")[:56], fill=(255, 255, 255), font=_load_cjk_font(44))
+    draw.text((54, 98), (level or "Panduan Belajar Terstruktur")[:56], fill=(186, 230, 253), font=_load_font(24, bold=True))
 
-    title_font = _load_font(34, bold=True, cjk=True)
-    sub_font = _load_font(26, bold=True, cjk=True)
-    body_font = _load_font(22, bold=False, cjk=True)
-    small_font = _load_font(19, bold=False, cjk=True)
+    y = header_h + 44
+    body_font = _load_cjk_font(28)
+    for ln in body_lines:
+        draw.text((56, y), ln, fill=ink, font=body_font)
+        y += 44
 
-    draw.text((48, 46), (title or "Kartu Belajar")[:58], fill=ink, font=title_font)
+    if ex_lines:
+        y += 18
+        box_h = len(ex_lines) * 40 + 44
+        draw.rounded_rectangle([48, y, w - 48, y + box_h], radius=16, fill=pill_bg, outline=accent, width=3)
+        ey = y + 20
+        for ln in ex_lines:
+            draw.text((74, ey), ln, fill=ink, font=_load_cjk_font(26))
+            ey += 40
 
-    if card_type == "character" and character.strip():
-        char_txt = character.strip()[:4]
-
-        # Left genkouyoushi writing-practice square
-        bx0, by0, bx1, by1 = 48, 118, 468, 538
-        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=20, fill=(255, 255, 255), outline=accent, width=4)
-
-        # Dashed center guide crosshairs (like Japanese kanji practice sheets)
-        mx = (bx0 + bx1) // 2
-        my = (by0 + by1) // 2
-        guide_c = (203, 213, 225)
-        for y in range(by0 + 14, by1 - 14, 18):
-            draw.line([(mx, y), (mx, min(y + 9, by1 - 14))], fill=guide_c, width=2)
-        for x in range(bx0 + 14, bx1 - 14, 18):
-            draw.line([(x, my), (min(x + 9, bx1 - 14), my)], fill=guide_c, width=2)
-
-        # Centered giant character
-        char_size = 250 if len(char_txt) == 1 else (165 if len(char_txt) == 2 else 110)
-        char_font = _load_font(char_size, bold=False, cjk=True)
-        bbox = draw.textbbox((0, 0), char_txt, font=char_font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        cx = bx0 + (bx1 - bx0 - tw) // 2 - bbox[0]
-        cy = by0 + (by1 - by0 - th) // 2 - bbox[1]
-        draw.text((cx, cy), char_txt, fill=(15, 23, 42), font=char_font)
-
-        # Meaning badge under the practice box
-        if meaning.strip():
-            draw.rounded_rectangle([48, 560, 468, 692], radius=16, fill=panel_bg, outline=border_c, width=2)
-            draw.text((68, 574), "ARTI / MAKNA", fill=accent, font=small_font)
-            y_m = 606
-            for ln in textwrap.wrap(meaning.strip(), width=28)[:2]:
-                draw.text((68, y_m), ln, fill=ink, font=sub_font)
-                y_m += 34
-
-        # Right panel: Readings, Stroke Order, Examples, Tip
-        rx0, ry0, rx1, ry1 = 500, 118, w - 48, 692
-        draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=20, fill=panel_bg, outline=border_c, width=2)
-
-        cursor_y = ry0 + 24
-        if readings:
-            draw.text((rx0 + 28, cursor_y), "CARA BACA", fill=accent, font=small_font)
-            cursor_y += 30
-            for rd in readings[:3]:
-                for ln in textwrap.wrap(str(rd).strip(), width=54)[:2]:
-                    draw.text((rx0 + 28, cursor_y), f"• {ln}", fill=ink, font=body_font)
-                    cursor_y += 30
-            cursor_y += 10
-
-        if strokes.strip():
-            draw.text((rx0 + 28, cursor_y), "PANDUAN PENULISAN & CORETAN", fill=accent, font=small_font)
-            cursor_y += 30
-            for ln in textwrap.wrap(strokes.strip(), width=56)[:3]:
-                draw.text((rx0 + 28, cursor_y), ln, fill=ink, font=body_font)
-                cursor_y += 28
-            cursor_y += 10
-
-        if examples:
-            draw.text((rx0 + 28, cursor_y), "CONTOH KATA / KALIMAT", fill=accent, font=small_font)
-            cursor_y += 30
-            for ex in examples[:4]:
-                if cursor_y > ry1 - 95:
-                    break
-                for ln in textwrap.wrap(str(ex).strip(), width=54)[:2]:
-                    draw.text((rx0 + 28, cursor_y), f"▸ {ln}", fill=ink, font=body_font)
-                    cursor_y += 28
-            cursor_y += 8
-
-        if tip.strip() and cursor_y < ry1 - 45:
-            draw.line([(rx0 + 28, cursor_y), (rx1 - 28, cursor_y)], fill=border_c, width=2)
-            cursor_y += 12
-            for ln in textwrap.wrap(f"Tip: {tip.strip()}", width=58)[:2]:
-                draw.text((rx0 + 28, cursor_y), ln, fill=muted, font=small_font)
-                cursor_y += 26
-    else:
-        # Concept / Summary Flashcard layout
-        px0, py0, px1, py1 = 48, 118, w - 48, 692
-        draw.rounded_rectangle([px0, py0, px1, py1], radius=20, fill=panel_bg, outline=border_c, width=2)
-        cursor_y = py0 + 28
-
-        if meaning.strip():
-            draw.text((px0 + 32, cursor_y), "RINGKASAN KONSEP", fill=accent, font=small_font)
-            cursor_y += 30
-            for ln in textwrap.wrap(meaning.strip(), width=84)[:3]:
-                draw.text((px0 + 32, cursor_y), ln, fill=ink, font=sub_font)
-                cursor_y += 34
-            cursor_y += 12
-
-        items = list(points or []) + list(examples or [])
-        if items:
-            draw.text((px0 + 32, cursor_y), "POIN INTI & CONTOH", fill=accent, font=small_font)
-            cursor_y += 32
-            for item in items[:7]:
-                if cursor_y > py1 - 80:
-                    break
-                for ln in textwrap.wrap(str(item).strip(), width=88)[:2]:
-                    draw.text((px0 + 32, cursor_y), f"▸ {ln}", fill=ink, font=body_font)
-                    cursor_y += 30
-                cursor_y += 4
-
-        if tip.strip() and cursor_y < py1 - 40:
-            draw.line([(px0 + 32, cursor_y), (px1 - 32, cursor_y)], fill=border_c, width=2)
-            cursor_y += 14
-            for ln in textwrap.wrap(f"Tip Belajar: {tip.strip()}", width=90)[:2]:
-                draw.text((px0 + 32, cursor_y), ln, fill=muted, font=small_font)
-                cursor_y += 26
-
+    final_w = 900
+    final_h = int(h * (final_w / w))
+    final = img.resize((final_w, final_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    final.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
 
 

@@ -6,7 +6,7 @@ import logging
 import re
 import socket
 from dataclasses import dataclass
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -18,12 +18,58 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Descriptive User-Agent compliant with Wikimedia/Openverse policies on cloud IPs
+# Descriptive User-Agent compliant with Wikimedia/Openverse/MediaWiki policies on cloud IPs
 WIKIMEDIA_USER_AGENT = "YumeDiscordBot/1.0 (https://github.com/ArcVielLouvent/proactive-discord-bot)"
-_PAGE_BROWSER_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+# Known anime/game/pop-culture MediaWiki/Fandom domains for accurate character artwork lookup
+_KNOWN_WIKI_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("fgo", "fate grand order", "fate/grand order", "fategrandorder", "type-moon", "typemoon"), ("fategrandorder.fandom.com", "typemoon.fandom.com")),
+    (("genshin", "genshin impact"), ("genshin-impact.fandom.com",)),
+    (("hsr", "honkai star rail", "star rail"), ("honkai-star-rail.fandom.com",)),
+    (("arknights", "endfield"), ("arknights.wiki.gg", "arknights.fandom.com")),
+    (("wuwa", "wuthering waves"), ("wutheringwaves.fandom.com", "wutheringwaves.wiki.gg")),
+    (("blue archive", "bluearchive"), ("bluearchive.wiki", "bluearchive.fandom.com")),
+    (("zenless", "zzz", "zenless zone zero"), ("zenless-zone-zero.fandom.com",)),
+    (("honkai impact", "hi3"), ("honkaiimpact3.fandom.com",)),
+    (("granblue", "gbf"), ("gbf.wiki",)),
+    (("frieren",), ("frieren.fandom.com",)),
+    (("sao", "sword art online"), ("swordartonline.fandom.com",)),
+    (("naruto",), ("naruto.fandom.com",)),
+    (("one piece", "onepiece"), ("onepiece.fandom.com",)),
+    (("bleach",), ("bleach.fandom.com",)),
+    (("jujutsu", "jjk"), ("jujutsu-kaisen.fandom.com",)),
+    (("demon slayer", "kimetsu"), ("kimetsu-no-yaiba.fandom.com",)),
+    (("attack on titan", "shingeki"), ("attackontitan.fandom.com",)),
+    (("hololive", "vtuber"), ("virtualyoutuber.fandom.com",)),
+    (("minecraft",), ("minecraft.wiki",)),
+    (("terraria",), ("terraria.wiki.gg",)),
+    (("elden ring",), ("eldenring.wiki.fextralife.com",)),
 )
+
+_POP_CULTURE_HINTS = (
+    "fgo",
+    "fandom",
+    "anime",
+    "manga",
+    "game",
+    "character",
+    "karakter",
+    "servant",
+    "waifu",
+    "husbando",
+    "genshin",
+    "arknights",
+    "honkai",
+    "wuthering",
+    "wuwa",
+    "blue archive",
+    "fate",
+    "vtuber",
+    "hololive",
+    "wiki",
+)
+
+_EXPLICIT_WIKI_DOMAIN_RE = re.compile(r"\b([a-z0-9-]+\.(?:fandom\.com|wiki\.gg|wiki|miraheze\.org))\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -44,33 +90,7 @@ class ImageResult:
 
 _BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "metadata.google.internal"}
 _BLOCKED_SUFFIXES = (".local", ".internal", ".localhost")
-_SKIP_IMAGE_EXTENSIONS = (".svg", ".ico", ".pdf", ".djvu", ".tif", ".tiff", ".webm", ".ogv", ".ogg")
-_MEDIAWIKI_HOST_SUFFIXES = (".fandom.com", ".wiki.gg", ".miraheze.org")
-_SKIP_IMG_KEYWORDS = ("logo", "favicon", "site-logo", "icon_", "badge", "spacer", "pixel", "avatar", "placeholder")
-_POP_CULTURE_HINTS = (
-    "fgo",
-    "fate",
-    "fandom",
-    "anime",
-    "manga",
-    "genshin",
-    "arknights",
-    "honkai",
-    "wuthering",
-    "blue archive",
-    "azur lane",
-    "granblue",
-    "vtuber",
-    "hololive",
-    "pokemon",
-    "game",
-    "servant",
-    "character",
-    "karakter",
-    "waifu",
-    "husbando",
-    "wiki",
-)
+_SKIP_IMAGE_EXTENSIONS = (".svg", ".pdf", ".djvu", ".tif", ".tiff", ".webm", ".ogv", ".ogg", ".ico")
 
 
 def _is_disallowed_ip(ip_str: str) -> bool:
@@ -89,26 +109,68 @@ def _is_usable_image_url(url: str) -> bool:
     cleaned = (url or "").strip()
     if not cleaned.startswith(("http://", "https://")):
         return False
-    parsed = urlparse(cleaned)
-    path = (parsed.path or "").lower()
+    path = (urlparse(cleaned).path or "").lower()
     if any(path.endswith(ext) for ext in _SKIP_IMAGE_EXTENSIONS):
+        return False
+    # Skip tiny Fandom/MediaWiki UI icons or site logos
+    if any(noise in path for noise in ("site-logo", "favicon", "site-favicon", "/avatars/", "placeholder")):
         return False
     return True
 
 
-def _clean_fandom_cdn_url(url: str) -> str:
-    """Normalize Fandom/Wikia image URLs so they resolve cleanly to full raster images."""
-    cleaned = (url or "").strip()
-    if "static.wikia.nocookie.net" in cleaned:
-        # Strip /scale-to-width-down/NNN suffixes so we get crisp full-size portrait instead of tiny thumbs
-        cleaned = re.sub(r"/scale-to-width-down/\d+", "", cleaned)
-        cleaned = re.sub(r"/window-crop/[^?]+", "", cleaned)
-    return cleaned
+def detect_wiki_domains(query: str, explicit_wiki: str = "") -> tuple[list[str], str]:
+    """Detect relevant Fandom/MediaWiki domains and strip wiki noise keywords from character query."""
+    domains: list[str] = []
+    seen: set[str] = set()
+
+    def _add(dom: str) -> None:
+        clean_dom = dom.strip().lower().removeprefix("https://").removeprefix("http://").split("/")[0]
+        if clean_dom and clean_dom not in seen:
+            seen.add(clean_dom)
+            domains.append(clean_dom)
+
+    if explicit_wiki:
+        _add(explicit_wiki)
+
+    for match in _EXPLICIT_WIKI_DOMAIN_RE.finditer(query or ""):
+        _add(match.group(1))
+
+    lower = f" {(query or '').lower()} "
+    cleaned_query = query or ""
+    for aliases, wiki_list in _KNOWN_WIKI_ALIASES:
+        matched_alias = False
+        for alias in aliases:
+            if re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", lower):
+                matched_alias = True
+                cleaned_query = re.sub(rf"(?<!\w){re.escape(alias)}(?!\w)", " ", cleaned_query, flags=re.IGNORECASE)
+        if matched_alias:
+            for w in wiki_list:
+                _add(w)
+
+    cleaned_query = re.sub(
+        r"\b(?:fandom|wiki|artwork|art|illust|ilustrasi|gambar|foto|character|karakter|dari|from)\b",
+        " ",
+        cleaned_query,
+        flags=re.IGNORECASE,
+    )
+    cleaned_query = _EXPLICIT_WIKI_DOMAIN_RE.sub(" ", cleaned_query)
+    cleaned_query = re.sub(r"\s+", " ", cleaned_query).strip()
+    return domains, cleaned_query or (query or "").strip()
 
 
-def _looks_like_pop_culture_query(query: str) -> bool:
+def _is_pop_culture_query(query: str) -> bool:
     lower = (query or "").lower()
     return any(hint in lower for hint in _POP_CULTURE_HINTS)
+
+
+def _normalize_fandom_image_url(url: str) -> str:
+    """Ensure Fandom/Wikia static image URLs resolve cleanly to high-res raster images."""
+    cleaned = (url or "").strip()
+    if "static.wikia.nocookie.net" in cleaned and "/revision/latest" in cleaned:
+        # Keep up to /revision/latest (removes broken scale/crop suffixes while preserving full image)
+        base = cleaned.split("/revision/latest", 1)[0]
+        return f"{base}/revision/latest"
+    return cleaned
 
 
 def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
@@ -148,53 +210,8 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
     return cleaned
 
 
-def extract_images_from_html(html: str, page_url: str, *, fallback_title: str = "", limit: int = 4) -> list[ImageResult]:
-    """Extract primary artwork/portraits (Fandom infobox, og:image, twitter:image, main <img>) from a webpage."""
-    soup = BeautifulSoup(html, "html.parser")
-    page_title = (soup.title.string.strip() if soup.title and soup.title.string else fallback_title or page_url)[:120]
-
-    raw_candidates: list[tuple[str, str]] = []
-
-    # 1. Fandom / MediaWiki portable infobox portraits (highest accuracy for anime/game characters)
-    for img in soup.select("img.pi-image-thumbnail, .portable-infobox img, .infobox img"):
-        src = (img.get("data-src") or img.get("src") or "").strip()
-        if src and not src.startswith("data:"):
-            raw_candidates.append((_clean_fandom_cdn_url(urljoin(page_url, src)), (img.get("alt") or page_title).strip()))
-
-    # 2. OpenGraph / Twitter Card hero images
-    for attr_name, attr_val in (("property", "og:image"), ("name", "twitter:image"), ("property", "og:image:secure_url")):
-        tag = soup.find("meta", attrs={attr_name: attr_val})
-        if tag and tag.get("content"):
-            src = _clean_fandom_cdn_url(urljoin(page_url, str(tag["content"]).strip()))
-            raw_candidates.append((src, page_title))
-
-    # 3. Prominent content images
-    for img in soup.select("article img, main img, .mw-parser-output img"):
-        src = (img.get("data-src") or img.get("src") or "").strip()
-        if not src or src.startswith("data:"):
-            continue
-        w_attr = str(img.get("width") or "").strip()
-        if w_attr.isdigit() and int(w_attr) < 160:
-            continue
-        raw_candidates.append((_clean_fandom_cdn_url(urljoin(page_url, src)), (img.get("alt") or page_title).strip()))
-
-    results: list[ImageResult] = []
-    seen: set[str] = set()
-    for img_url, title in raw_candidates:
-        if img_url in seen or not _is_usable_image_url(img_url):
-            continue
-        lower_u = img_url.lower()
-        if any(bad in lower_u for bad in _SKIP_IMG_KEYWORDS):
-            continue
-        seen.add(img_url)
-        results.append(ImageResult(title=(title or page_title)[:120], image_url=img_url, source_url=page_url))
-        if len(results) >= limit:
-            break
-    return results
-
-
 class WebSearchService:
-    """Multi-provider web search, contextual web/Fandom image search, & page reader."""
+    """Multi-provider web search, Fandom/Wiki + cloud-reliable image search, & page reader."""
 
     def __init__(
         self,
@@ -232,8 +249,14 @@ class WebSearchService:
 
         return await self._search_duckduckgo(clean_query, clamped)
 
-    async def search_images(self, query: str, max_results: int = 4) -> list[ImageResult]:
-        """Search web images: DuckDuckGo -> Contextual Web/Fandom Pages -> Wikimedia/Openverse/Wikipedia."""
+    async def search_images(
+        self,
+        query: str,
+        max_results: int = 4,
+        *,
+        wiki_domain: str = "",
+    ) -> list[ImageResult]:
+        """Search public web images with Fandom/MediaWiki + web-page OG extraction + cloud-reliable fallbacks."""
         clean_query = (query or "").strip()
         if not clean_query:
             return []
@@ -246,29 +269,52 @@ class WebSearchService:
             for item in items:
                 if item.image_url in seen_urls or not _is_usable_image_url(item.image_url):
                     continue
-                if (item.width and item.width < 200) or (item.height and item.height < 150):
+                if (item.width and item.width < 180) or (item.height and item.height < 140):
                     continue
                 seen_urls.add(item.image_url)
                 collected.append(item)
                 if len(collected) >= clamped:
                     return
 
-        # For anime/game/fandom queries, prioritize web page & Fandom Wiki extraction BEFORE generic encyclopedias
-        # so "Taigong Wang FGO" returns FGO artwork instead of historical paintings from Wikipedia!
-        is_pop = _looks_like_pop_culture_query(clean_query)
-        if is_pop:
+        wiki_domains, stripped_subject = detect_wiki_domains(clean_query, explicit_wiki=wiki_domain)
+        is_fandom_or_anime = bool(wiki_domains) or _is_pop_culture_query(clean_query)
+
+        # 1. If a specific Fandom/Game/Anime wiki is matched, query its MediaWiki API FIRST!
+        # This prevents historical Wikipedia paintings from hijacking FGO/Genshin/Arknights character lookups.
+        if wiki_domains:
+            for dom in wiki_domains:
+                if len(collected) >= clamped:
+                    break
+                try:
+                    batch = await self._search_images_mediawiki(dom, stripped_subject, max(clamped, 4))
+                    before = len(collected)
+                    _append_unique(batch)
+                    if len(collected) > before:
+                        logger.info(
+                            "Image search '%s' (Wiki %s): +%d hasil",
+                            stripped_subject[:40],
+                            dom,
+                            len(collected) - before,
+                        )
+                except Exception as exc:
+                    logger.warning("Wiki image search %s gagal untuk '%s': %s", dom, stripped_subject[:40], exc)
+
+        # 2. General providers — order depends on whether this is pop-culture/fandom or general/factual
+        if is_fandom_or_anime:
             providers = (
                 ("DuckDuckGo Images", self._search_images_duckduckgo),
-                ("Web & Fandom Pages", self._search_images_from_web_pages),
+                ("Web Page OG/Infobox", self._search_images_from_web_pages),
+                ("Wikimedia Commons", self._search_images_wikimedia),
                 ("Openverse", self._search_images_openverse),
+                ("Wikipedia PageImages", self._search_images_wikipedia),
             )
         else:
             providers = (
                 ("DuckDuckGo Images", self._search_images_duckduckgo),
-                ("Web & Fandom Pages", self._search_images_from_web_pages),
                 ("Wikimedia Commons", self._search_images_wikimedia),
                 ("Openverse", self._search_images_openverse),
                 ("Wikipedia PageImages", self._search_images_wikipedia),
+                ("Web Page OG/Infobox", self._search_images_from_web_pages),
             )
 
         for name, provider in providers:
@@ -288,123 +334,166 @@ class WebSearchService:
             logger.warning("Tidak ada gambar yang ditemukan dari semua provider untuk '%s'", clean_query[:60])
         return collected[:clamped]
 
-    async def _fetch_mediawiki_page_images(
-        self,
-        client: httpx.AsyncClient,
-        page_url: str,
-        fallback_title: str,
-        limit: int = 3,
-    ) -> list[ImageResult]:
-        """Use MediaWiki API on Fandom / wiki.gg sites to pull official portrait artwork reliably."""
-        parsed = urlparse(page_url)
-        host = (parsed.hostname or "").lower()
-        if not host.endswith(_MEDIAWIKI_HOST_SUFFIXES):
-            return []
-
-        if "/wiki/" not in parsed.path:
-            return []
-        raw_title = unquote(parsed.path.split("/wiki/", 1)[1]).strip("/")
-        if not raw_title:
-            return []
-
-        api_url = f"{parsed.scheme}://{parsed.netloc}/api.php"
-        params = {
-            "action": "query",
-            "format": "json",
-            "titles": raw_title,
-            "prop": "pageimages",
-            "piprop": "original|thumbnail",
-            "pithumbsize": "1024",
+    async def _search_images_mediawiki(self, domain: str, query: str, max_results: int) -> list[ImageResult]:
+        """Query a Fandom / Wiki.gg / MediaWiki API directly for character pageimages & file artwork."""
+        safe_api = validate_public_url(f"https://{domain}/api.php", resolve_dns=True)
+        headers = {
+            "User-Agent": WIKIMEDIA_USER_AGENT,
+            "Accept": "application/json",
         }
-        try:
-            resp = await client.get(api_url, params=params, headers={"User-Agent": WIKIMEDIA_USER_AGENT})
-            resp.raise_for_status()
-            pages = (resp.json().get("query") or {}).get("pages") or {}
-        except Exception:
-            return []
-
         results: list[ImageResult] = []
-        for page in pages.values():
-            orig = page.get("original") or {}
-            thumb = page.get("thumbnail") or {}
-            img_url = _clean_fandom_cdn_url(str(orig.get("source") or thumb.get("source") or "").strip())
-            if not _is_usable_image_url(img_url):
-                continue
-            results.append(
-                ImageResult(
-                    title=str(page.get("title") or fallback_title)[:120],
-                    image_url=img_url,
-                    source_url=page_url,
-                    width=int(orig.get("width") or thumb.get("width") or 0),
-                    height=int(orig.get("height") or thumb.get("height") or 0),
-                )
-            )
-            if len(results) >= limit:
-                break
+        seen: set[str] = set()
+
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True, headers=headers) as client:
+            # Pass A: Search character/article pages and grab pageimages (original/thumbnail)
+            params_pages = {
+                "action": "query",
+                "format": "json",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrlimit": str(min(10, max_results * 2)),
+                "prop": "pageimages|info",
+                "inprop": "url",
+                "piprop": "original|thumbnail",
+                "pithumbsize": "1000",
+            }
+            resp = await client.get(safe_api, params=params_pages)
+            if resp.status_code == 200:
+                pages = (resp.json().get("query") or {}).get("pages") or {}
+                for page in sorted(pages.values(), key=lambda p: p.get("index", 999)):
+                    orig = page.get("original") or {}
+                    thumb = page.get("thumbnail") or {}
+                    raw_img = str(orig.get("source") or thumb.get("source") or "").strip()
+                    img_url = _normalize_fandom_image_url(raw_img)
+                    if not img_url or img_url in seen or not _is_usable_image_url(img_url):
+                        continue
+                    seen.add(img_url)
+                    results.append(
+                        ImageResult(
+                            title=f"{str(page.get('title') or query)} ({domain})"[:120],
+                            image_url=img_url,
+                            source_url=str(page.get("fullurl") or f"https://{domain}/wiki/{query.replace(' ', '_')}"),
+                            width=int(orig.get("width") or thumb.get("width") or 0),
+                            height=int(orig.get("height") or thumb.get("height") or 0),
+                        )
+                    )
+                    if len(results) >= max_results:
+                        return results
+
+            # Pass B: Search File namespace (namespace 6) on the wiki for character stage/portrait art
+            params_files = {
+                "action": "query",
+                "format": "json",
+                "generator": "search",
+                "gsrnamespace": "6",
+                "gsrsearch": query,
+                "gsrlimit": str(min(12, max_results * 3)),
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime",
+                "iiurlwidth": "1000",
+            }
+            resp_files = await client.get(safe_api, params=params_files)
+            if resp_files.status_code == 200:
+                file_pages = (resp_files.json().get("query") or {}).get("pages") or {}
+                for page in sorted(file_pages.values(), key=lambda p: p.get("index", 999)):
+                    infos = page.get("imageinfo") or []
+                    if not infos:
+                        continue
+                    info = infos[0]
+                    mime = str(info.get("mime") or "").lower()
+                    if mime and not mime.startswith(("image/jpeg", "image/png", "image/webp")):
+                        continue
+                    raw_img = str(info.get("thumburl") or info.get("url") or "").strip()
+                    img_url = _normalize_fandom_image_url(raw_img)
+                    if not img_url or img_url in seen or not _is_usable_image_url(img_url):
+                        continue
+                    seen.add(img_url)
+                    title = str(page.get("title") or query).removeprefix("File:")
+                    results.append(
+                        ImageResult(
+                            title=f"{title} ({domain})"[:120],
+                            image_url=img_url,
+                            source_url=str(info.get("descriptionurl") or f"https://{domain}"),
+                            width=int(info.get("thumbwidth") or info.get("width") or 0),
+                            height=int(info.get("thumbheight") or info.get("height") or 0),
+                        )
+                    )
+                    if len(results) >= max_results:
+                        return results
+
         return results
 
     async def _search_images_from_web_pages(self, query: str, max_results: int) -> list[ImageResult]:
-        """Find top relevant web/Fandom pages via web_search and extract their primary artwork/og:image."""
-        web_results = await self.search(query, max_results=5)
+        """Use web search results and extract og:image / infobox artwork from matching public pages."""
+        web_results = await self.search(query, max_results=4)
         if not web_results:
             return []
 
-        # Prioritize wiki / fandom / game databases first when present
-        def _rank_url(res: SearchResult) -> int:
-            u = (res.url or "").lower()
-            if any(dom in u for dom in ("fandom.com", "wiki.gg", "gamepress.gg", "atlasacademy.io", "myanimelist.net")):
-                return 0
-            return 1
-
-        ordered = sorted(web_results, key=_rank_url)[:4]
-        found: list[ImageResult] = []
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+        }
+        results: list[ImageResult] = []
         seen: set[str] = set()
 
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            for res in ordered:
-                if len(found) >= max_results:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+            for res in web_results:
+                if len(results) >= max_results:
                     break
+                if not res.url:
+                    continue
                 try:
                     safe_url = validate_public_url(res.url, resolve_dns=True)
-                except ValueError:
-                    continue
+                    parsed = urlparse(safe_url)
+                    host = (parsed.hostname or "").lower()
+                    # If the search hit a Fandom/Wiki.gg page directly, try its MediaWiki API too
+                    if host.endswith(("fandom.com", "wiki.gg")):
+                        wiki_imgs = await self._search_images_mediawiki(host, query, max_results - len(results))
+                        for wi in wiki_imgs:
+                            if wi.image_url not in seen:
+                                seen.add(wi.image_url)
+                                results.append(wi)
+                        if len(results) >= max_results:
+                            break
 
-                # Try fast MediaWiki API first for Fandom/wiki.gg pages
-                mw_imgs = await self._fetch_mediawiki_page_images(client, safe_url, res.title, limit=2)
-                for im in mw_imgs:
-                    if im.image_url not in seen:
-                        seen.add(im.image_url)
-                        found.append(im)
-                        if len(found) >= max_results:
-                            return found
-
-                # Scrape og:image & infobox images from HTML
-                try:
-                    resp = await client.get(
-                        safe_url,
-                        headers={
-                            "User-Agent": _PAGE_BROWSER_UA,
-                            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-                        },
-                    )
-                    if resp.status_code >= 400:
+                    page_resp = await client.get(safe_url)
+                    if page_resp.status_code >= 400:
                         continue
-                    extracted = extract_images_from_html(
-                        resp.text[:350_000],
-                        safe_url,
-                        fallback_title=res.title,
-                        limit=3,
-                    )
-                    for im in extracted:
-                        if im.image_url not in seen:
-                            seen.add(im.image_url)
-                            found.append(im)
-                            if len(found) >= max_results:
-                                return found
+                    soup = BeautifulSoup(page_resp.text[:250_000], "html.parser")
+                    candidate_urls: list[str] = []
+
+                    # 1. OpenGraph / Twitter image meta tags
+                    for meta_key, meta_val in (("property", "og:image"), ("name", "twitter:image")):
+                        tag = soup.find("meta", attrs={meta_key: meta_val})
+                        if tag and tag.get("content"):
+                            candidate_urls.append(urljoin(safe_url, str(tag["content"]).strip()))
+
+                    # 2. Fandom / MediaWiki infobox hero images
+                    for img_tag in soup.select(".pi-image-thumbnail, .infobox img, figure.pi-item img")[:4]:
+                        src = img_tag.get("data-src") or img_tag.get("src")
+                        if src:
+                            candidate_urls.append(urljoin(safe_url, str(src).strip()))
+
+                    for raw_u in candidate_urls:
+                        img_url = _normalize_fandom_image_url(raw_u)
+                        if img_url in seen or not _is_usable_image_url(img_url):
+                            continue
+                        seen.add(img_url)
+                        results.append(
+                            ImageResult(
+                                title=res.title[:120],
+                                image_url=img_url,
+                                source_url=res.url,
+                            )
+                        )
+                        if len(results) >= max_results:
+                            break
                 except Exception:
                     continue
-
-        return found[:max_results]
+        return results
 
     async def _search_images_duckduckgo(self, query: str, max_results: int) -> list[ImageResult]:
         def _run() -> list[ImageResult]:
@@ -412,7 +501,7 @@ class WebSearchService:
                 raw = list(ddgs.images(query, max_results=max_results * 2))
             results: list[ImageResult] = []
             for item in raw:
-                img_url = _clean_fandom_cdn_url(str(item.get("image") or "").strip())
+                img_url = _normalize_fandom_image_url(str(item.get("image") or "").strip())
                 if not _is_usable_image_url(img_url):
                     continue
                 results.append(

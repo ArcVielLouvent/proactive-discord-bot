@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install WeasyPrint native libs (Pango/Cairo/GdkPixbuf) + clean Latin & Japanese CJK fonts
+# Install WeasyPrint native libs (Pango/Cairo/GdkPixbuf) + Latin & Japanese CJK fonts
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libpango-1.0-0 \
