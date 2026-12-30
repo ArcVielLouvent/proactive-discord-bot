@@ -43,11 +43,11 @@ def _parse_int_tuple(value: str | None) -> tuple[int, ...]:
 @dataclass(frozen=True)
 class Settings:
     discord_token: str
-    bot_name: str = "Yume"
     command_prefix: str = "!"
     llm_api_key: str = ""
-    llm_base_url: str = "https://api.groq.com/openai/v1"
-    llm_model: str = "llama-3.3-70b-versatile"
+    llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    llm_model: str = "gemini-helium"
+    llm_reasoning_effort: str = ""
     tavily_api_key: str = ""
     brave_api_key: str = ""
     lavalink_uri: str = "http://localhost:2333"
@@ -66,11 +66,14 @@ class Settings:
 
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
-            bot_name=os.getenv("BOT_NAME", "Yume").strip() or "Yume",
             command_prefix=os.getenv("COMMAND_PREFIX", "!").strip() or "!",
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
-            llm_base_url=os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip(),
-            llm_model=os.getenv("LLM_MODEL", "llama-3.3-70b-versatile").strip(),
+            llm_base_url=os.getenv(
+                "LLM_BASE_URL",
+                "https://generativelanguage.googleapis.com/v1beta/openai/",
+            ).strip(),
+            llm_model=os.getenv("LLM_MODEL", "gemini-helium").strip(),
+            llm_reasoning_effort=os.getenv("LLM_REASONING_EFFORT", "").strip().lower(),
             tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
             brave_api_key=os.getenv("BRAVE_API_KEY", "").strip(),
             lavalink_uri=os.getenv("LAVALINK_URI", "http://localhost:2333").strip(),

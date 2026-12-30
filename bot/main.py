@@ -36,6 +36,7 @@ class ProactiveBot(commands.Bot):
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
             model=settings.llm_model,
+            reasoning_effort=settings.llm_reasoning_effort,
         )
         self.web_search = WebSearchService(
             tavily_api_key=settings.tavily_api_key,
@@ -56,15 +57,14 @@ class ProactiveBot(commands.Bot):
         logger.info("Slash commands tersinkronisasi: %d perintah", len(synced))
 
     async def on_ready(self) -> None:
+        activity = discord.Activity(
+            type=discord.ActivityType.listening,
+            name="musik & jaga server | /ask",
+        )
+        await self.change_presence(status=discord.Status.online, activity=activity)
         if self.user:
-            activity = discord.Activity(
-                type=discord.ActivityType.listening,
-                name=f"obrolan server | @{self.settings.bot_name}",
-            )
-            await self.change_presence(status=discord.Status.online, activity=activity)
             logger.info(
-                "%s aktif sebagai %s (ID: %s) di %d server",
-                self.settings.bot_name,
+                "Yume aktif sebagai %s (ID: %s) di %d server",
                 self.user,
                 self.user.id,
                 len(self.guilds),
