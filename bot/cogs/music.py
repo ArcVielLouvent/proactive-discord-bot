@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+import wavelink
+
+from bot.services.music_resolver import (
+    MusicCandidate,
+    MusicIntent,
+    build_search_queries,
+    extract_url,
+    format_duration,
+    is_direct_music_url,
+    rank_candidates,
+    should_disambiguate,
+)
+from bot.ui.music_view import TrackDisambiguationView
+
+if TYPE_CHECKING:
+    from bot.main import ProactiveBot
+
+logger = logging.getLogger(__name__)
+
+
+class MusicCog(commands.Cog):
+    """Multi-platform Lavalink + LavaSrc music engine with anti-mismatch NLP resolver."""
+
+    def __init__(self, bot: ProactiveBot) -> None:
+        self.bot = bot
+        self._node_connected = False
+
+    async def connect_lavalink(self) -> bool:
+        try:
+            if wavelink.Pool.nodes:
+                for node in wavelink.Pool.nodes.values():
+                    if node.status == wavelink.NodeStatus.CONNECTED:
+                        self._node_connected = True
+                        return True
+
+            node = wavelink.Node(
+                uri=self.bot.settings.lavalink_uri,
+                password=self.bot.settings.lavalink_password,
+            )
+            await wavelink.Pool.connect(nodes=[node], client=self.bot, cache_capacity=100)
+            self._node_connected = True
+            logger.info("Terhubung ke Lavalink di %s", self.bot.settings.lavalink_uri)
+            return True
+        except Exception as exc:
+            self._node_connected = False
+            logger.warning("Lavalink belum tersedia di %s: %s", self.bot.settings.lavalink_uri, exc)
+            return False
+
+    @commands.Cog.listener()
+    async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
+        self._node_connected = True
+        logger.info("Lavalink node siap: %s (resumed=%s)", payload.node.identifier, payload.resumed)
+
+    async def _ensure_player(
+        self,
+        guild: discord.Guild,
+        voice_channel: discord.VoiceChannel | discord.StageChannel,
+    ) -> wavelink.Player:
+        vc = guild.voice_client
+        if isinstance(vc, wavelink.Player):
+            if vc.channel != voice_channel:
+                await vc.move_to(voice_channel)
+            vc.autoplay = wavelink.AutoPlayMode.partial
+            return vc
+
+        player: wavelink.Player = await voice_channel.connect(cls=wavelink.Player)
+        player.autoplay = wavelink.AutoPlayMode.partial
+        return player
+
+    async def _enqueue_playable(
+        self,
+        guild: discord.Guild,
+        voice_channel: discord.VoiceChannel | discord.StageChannel,
+        playable: wavelink.Playable,
+    ) -> str:
+        player = await self._ensure_player(guild, voice_channel)
+        duration = format_duration(playable.length)
+        if not player.playing:
+            await player.play(playable)
+            return f"Memutar sekarang: **{playable.title}** — {playable.author} (`{duration}`)"
+
+        await player.queue.put_wait(playable)
+        return f"Ditambahkan ke antrean (#{len(player.queue)}): **{playable.title}** — {playable.author} (`{duration}`)"
+
+    async def resolve_and_play(
+        self,
+        *,
+        guild: discord.Guild,
+        requester: discord.Member,
+        query: str,
+        raw_url: str | None = None,
+        artist: str = "",
+        track: str = "",
+        ambiguous: bool = False,
+    ) -> tuple[str, discord.ui.View | None]:
+        if not requester.voice or not requester.voice.channel:
+            return "Masuk ke Voice Channel terlebih dahulu sebelum memutar musik.", None
+
+        voice_channel = requester.voice.channel
+        if not await self.connect_lavalink():
+            return (
+                "Server audio **Lavalink** belum berjalan atau tidak dapat dihubungi. "
+                "Jalankan `docker compose up -d` dan pastikan `LAVALINK_URI` benar."
+            ), None
+
+        direct_url = (raw_url or "").strip() or (extract_url(query) if is_direct_music_url(query) else None)
+
+        # Path 1: Explicit link from YouTube / Spotify / SoundCloud / Apple Music / Deezer
+        if direct_url:
+            try:
+                tracks = await wavelink.Playable.search(direct_url, source=None)
+            except Exception as exc:
+                return f"Gagal memuat link audio dari Lavalink: {exc}", None
+
+            if not tracks:
+                return f"Tidak ada audio yang ditemukan dari link `{direct_url}`.", None
+
+            if isinstance(tracks, wavelink.Playlist):
+                player = await self._ensure_player(guild, voice_channel)
+                added = await player.queue.put_wait(tracks)
+                if not player.playing and not player.queue.is_empty:
+                    await player.play(player.queue.get())
+                return f"Playlist **{tracks.name}** ({added} lagu) ditambahkan ke antrean.", None
+
+            return await self._enqueue_playable(guild, voice_channel, tracks[0]), None
+
+        # Path 2: NLP-resolved query with prioritized studio sources + anti-mismatch scoring
+        intent = MusicIntent(
+            raw_url=None,
+            artist=artist.strip(),
+            track=track.strip(),
+            ambiguous=ambiguous,
+            fallback_query=query.strip(),
+        )
+        search_queries = build_search_queries(intent)
+        if not search_queries:
+            return "Judul lagu atau link tidak boleh kosong.", None
+
+        found_playables: list[wavelink.Playable] = []
+        for sq in search_queries:
+            try:
+                # source=None ensures explicit Lavalink prefixes (ytmsearch:/spsearch:/ytsearch:) are not double-prefixed
+                res = await wavelink.Playable.search(sq, source=None)
+                if isinstance(res, wavelink.Playlist):
+                    found_playables = list(res.tracks[:8])
+                elif res:
+                    found_playables = list(res[:8])
+                if found_playables:
+                    break
+            except Exception as exc:
+                logger.debug("Pencarian `%s` gagal: %s", sq, exc)
+
+        if not found_playables:
+            return f"Lagu untuk permintaan `{query}` tidak ditemukan di YouTube Music, Spotify, maupun YouTube.", None
+
+        candidates = [
+            MusicCandidate(
+                title=t.title,
+                author=t.author,
+                uri=t.uri or "",
+                length_ms=t.length,
+                source=str(t.source),
+                raw=t,
+            )
+            for t in found_playables
+        ]
+        ranked = rank_candidates(candidates, intent, original_query=query)
+
+        if should_disambiguate(ranked, intent):
+            top_candidates = [cand for cand, _ in ranked[:5]]
+
+            async def _on_pick(chosen: MusicCandidate) -> str:
+                if not isinstance(chosen.raw, wavelink.Playable):
+                    return "Track tidak valid."
+                return await self._enqueue_playable(guild, voice_channel, chosen.raw)
+
+            view = TrackDisambiguationView(
+                requester_id=requester.id,
+                candidates=top_candidates,
+                on_select_coro=_on_pick,
+            )
+            return (
+                "Beberapa lagu cocok dengan permintaanmu. Pilih lagu yang tepat dari menu di bawah ini:"
+            ), view
+
+        best_candidate, best_score = ranked[0]
+        assert isinstance(best_candidate.raw, wavelink.Playable)
+        msg = await self._enqueue_playable(guild, voice_channel, best_candidate.raw)
+        return f"{msg}\n*(Match confidence: {int(best_score * 100)}%)*", None
+
+    async def control_playback(self, guild: discord.Guild, action: str) -> str:
+        vc = guild.voice_client
+        if not isinstance(vc, wavelink.Player):
+            return "Bot sedang tidak terhubung ke Voice Channel."
+
+        if action == "pause":
+            await vc.pause(True)
+            return "Pemutaran dijeda."
+        if action == "resume":
+            await vc.pause(False)
+            return "Pemutaran dilanjutkan."
+        if action == "skip":
+            current = vc.current
+            await vc.skip(force=True)
+            return f"Melewati lagu: **{current.title}**." if current else "Lagu dilewati."
+        if action == "stop":
+            vc.queue.clear()
+            await vc.disconnect()
+            return "Pemutaran dihentikan, antrean dibersihkan, dan bot keluar dari Voice Channel."
+        if action == "now_playing":
+            if not vc.current:
+                return "Tidak ada lagu yang sedang diputar."
+            pos = format_duration(vc.position)
+            dur = format_duration(vc.current.length)
+            return f"Sedang diputar: **{vc.current.title}** — {vc.current.author} (`{pos} / {dur}`)"
+        if action == "queue":
+            if vc.queue.is_empty:
+                return "Antrean lagu saat ini kosong."
+            lines = [
+                f"{idx}. **{t.title}** — {t.author} (`{format_duration(t.length)}`)"
+                for idx, t in enumerate(list(vc.queue)[:10], start=1)
+            ]
+            extra = f"\n...dan {len(vc.queue) - 10} lagu lainnya." if len(vc.queue) > 10 else ""
+            return "**Antrean Lagu:**\n" + "\n".join(lines) + extra
+        return f"Aksi musik `{action}` tidak dikenali."
+
+    # --- Slash Commands ---
+    @app_commands.command(name="play", description="Putar musik dari URL (Spotify/YT/SoundCloud) atau judul lagu.")
+    @app_commands.describe(query="Link langsung atau judul + artis lagu")
+    async def slash_play(self, interaction: discord.Interaction, query: str) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Perintah ini hanya bisa dipakai di server.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        text, view = await self.resolve_and_play(guild=interaction.guild, requester=interaction.user, query=query)
+        msg = await interaction.followup.send(content=text, view=view or discord.utils.MISSING, wait=True)
+        if isinstance(view, TrackDisambiguationView):
+            view.message = msg
+
+    @app_commands.command(name="skip", description="Lewati lagu yang sedang diputar.")
+    async def slash_skip(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(await self.control_playback(interaction.guild, "skip"))
+
+    @app_commands.command(name="pause", description="Jeda pemutaran musik.")
+    async def slash_pause(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(await self.control_playback(interaction.guild, "pause"))
+
+    @app_commands.command(name="resume", description="Lanjutkan pemutaran musik.")
+    async def slash_resume(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(await self.control_playback(interaction.guild, "resume"))
+
+    @app_commands.command(name="stop", description="Hentikan musik dan keluarkan bot dari voice channel.")
+    async def slash_stop(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(await self.control_playback(interaction.guild, "stop"))
+
+    @app_commands.command(name="queue", description="Lihat antrean lagu saat ini.")
+    async def slash_queue(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(await self.control_playback(interaction.guild, "queue"))
+
+    @app_commands.command(name="nowplaying", description="Lihat lagu yang sedang diputar.")
+    async def slash_nowplaying(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(await self.control_playback(interaction.guild, "now_playing"))
+
+
+async def setup(bot: ProactiveBot) -> None:
+    await bot.add_cog(MusicCog(bot))
