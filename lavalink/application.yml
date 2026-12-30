@@ -10,21 +10,20 @@ plugins:
     allowDirectPlaylistIds: true
     clients:
       - ANDROID_VR
+      - MUSIC
       - IOS
       - ANDROID
-      - MUSIC
       - TVHTML5_SIMPLY
       - WEBEMBEDDED
       - WEB
-      # Aktifkan TV hanya jika sudah mengaktifkan OAuth TV di bawah
+      # Aktifkan TV hanya jika memakai OAuth "TV" (playback TV wajib sign-in):
       # - TV
-    # === OPSIONAL: YouTube OAuth (format baru youtube-plugin 2.0.0-rc.1) ===
-    # Diperlukan bila IP datacenter GCP tetap diblokir ("Sign in to confirm you're not a bot" / "requires login").
-    # Gunakan akun Google cadangan (bukan akun utama) karena ada risiko pembatasan akun oleh YouTube.
-    # Langkah:
-    # 1. Hapus tanda # pada `oauth:` dan `initialize: "VR"` (atau `"TV"` + uncomment `- TV` di clients).
-    # 2. Restart lavalink & buka URL + kode yang muncul di `docker compose logs -f lavalink`.
-    # 3. Salin refresh token dari log ke list `vr:` (atau `tv:`), comment lagi `initialize:`, lalu recreate lavalink.
+
+    # YouTube OAuth (khusus youtube-plugin 2.0.0-rc.1) — aktifkan hanya jika IP GCP
+    # masih kena "This video requires login" / "Sign in to confirm you're not a bot".
+    # PENTING: Selalu gunakan akun Google cadangan (burner), JANGAN akun utama!
+    # Langkah 1: uncomment blok oauth + `initialize: "VR"` (atau "TV"), lalu lihat kode di log Lavalink.
+    # Langkah 2: setelah refresh token muncul di log, hapus/comment `initialize` lalu isi di `vr:` / `tv:`.
     # oauth:
     #   initialize: "VR"
     #   maxConsecutiveRefreshFailCount: 3
@@ -97,4 +96,3 @@ logging:
   level:
     root: INFO
     lavalink: INFO
-    dev.lavalink.youtube.oauth.YoutubeOauth2Handler: INFO
