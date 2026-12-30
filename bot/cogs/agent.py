@@ -4,13 +4,14 @@ import io
 import json
 import logging
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from bot.services.file_generator import create_file
+from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file
 from bot.services.llm import SYSTEM_PROMPT, split_discord_message
 from bot.services.web_search import format_search_results
 from bot.ui.confirm_view import ConfirmActionView
@@ -19,6 +20,7 @@ from bot.ui.music_view import TrackDisambiguationView
 if TYPE_CHECKING:
     from bot.cogs.moderation import ModerationCog
     from bot.cogs.music import MusicCog
+    from bot.cogs.proactive import ProactiveCog
     from bot.main import ProactiveBot
 
 logger = logging.getLogger(__name__)
@@ -58,7 +60,10 @@ class AgentCog(commands.Cog):
                 kwargs["view"] = view
 
             if idx == 0 and reply_to is not None:
-                last_msg = await reply_to.reply(**kwargs)
+                try:
+                    last_msg = await reply_to.reply(**kwargs)
+                except discord.HTTPException:
+                    last_msg = await channel.send(**kwargs)
             else:
                 last_msg = await channel.send(**kwargs)
 
@@ -106,9 +111,11 @@ class AgentCog(commands.Cog):
             return summary_text, None
 
         ext = f".{output_format}"
-        target_name = filename.strip() if filename else f"ringkasan_channel{ext}"
-        if not target_name.lower().endswith(ext):
-            target_name = f"{target_name}{ext}"
+        raw_name = filename.strip() if filename else f"ringkasan_channel{ext}"
+        if Path(raw_name).suffix.lower() in ALLOWED_EXTENSIONS:
+            target_name = f"{Path(raw_name).stem}{ext}"
+        else:
+            target_name = f"{raw_name}{ext}"
 
         generated = create_file(target_name, summary_text, title="Ringkasan Diskusi Channel")
         dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
@@ -146,7 +153,6 @@ class AgentCog(commands.Cog):
                 await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
                 return
 
-            # Append assistant message with tool calls in dict format for broad OpenAI-compat provider support
             messages.append(
                 {
                     "role": "assistant",
@@ -315,7 +321,6 @@ class AgentCog(commands.Cog):
                 else:
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": f"Tool `{fn_name}` tidak dikenal."})
 
-        # Final synthesis after exhausting tool iterations
         final_msg = await self.bot.llm.complete(messages, use_tools=False)
         final_text = (final_msg.content or "Selesai memproses permintaan.").strip()
         self.bot.memory.add(channel_id, "user", user_text)
@@ -336,6 +341,17 @@ class AgentCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or not self.bot.user:
+            return
+
+        # Skip scam messages that ProactiveCog handles & deletes
+        proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
+        if (
+            self.bot.settings.proactive_automod_enabled
+            and proactive_cog is not None
+            and isinstance(message.author, discord.Member)
+            and not message.author.guild_permissions.manage_messages
+            and proactive_cog.guard.check_scam(message.content)
+        ):
             return
 
         is_mentioned = self.bot.user in message.mentions
@@ -364,7 +380,10 @@ class AgentCog(commands.Cog):
                 )
         except Exception as exc:
             logger.exception("Error saat menjalankan agent")
-            await message.reply(f"Terjadi kendala saat memproses permintaan: `{exc}`")
+            try:
+                await message.reply(f"Terjadi kendala saat memproses permintaan: `{exc}`")
+            except discord.HTTPException:
+                pass
 
     @commands.command(name="ask")
     async def prefix_ask(self, ctx: commands.Context, *, prompt: str) -> None:

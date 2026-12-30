@@ -116,7 +116,7 @@ class MusicCog(commands.Cog):
         # Path 1: Explicit link from YouTube / Spotify / SoundCloud / Apple Music / Deezer
         if direct_url:
             try:
-                tracks = await wavelink.Playable.search(direct_url)
+                tracks = await wavelink.Playable.search(direct_url, source=None)
             except Exception as exc:
                 return f"Gagal memuat link audio dari Lavalink: {exc}", None
 
@@ -147,7 +147,8 @@ class MusicCog(commands.Cog):
         found_playables: list[wavelink.Playable] = []
         for sq in search_queries:
             try:
-                res = await wavelink.Playable.search(sq)
+                # source=None ensures explicit Lavalink prefixes (ytmsearch:/spsearch:/ytsearch:) are not double-prefixed
+                res = await wavelink.Playable.search(sq, source=None)
                 if isinstance(res, wavelink.Playlist):
                     found_playables = list(res.tracks[:8])
                 elif res:

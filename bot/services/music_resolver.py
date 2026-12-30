@@ -36,6 +36,8 @@ NOISE_KEYWORDS = (
     "reaction",
 )
 
+_NOISE_PATTERNS = tuple((kw, re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE)) for kw in NOISE_KEYWORDS)
+
 OFFICIAL_AUTHOR_HINTS = ("- topic", "vevo", "official")
 
 
@@ -130,9 +132,9 @@ def score_candidate(
 
     score = (0.60 * track_score) + (0.30 * artist_score) + official_bonus
 
-    # 4. Penalize unrequested variants (nightcore, slowed, cover, live, remix, etc.)
-    for noise in NOISE_KEYWORDS:
-        if noise in title_lower and noise not in requested_lower:
+    # 4. Penalize unrequested variants using word boundaries (avoids penalizing 'Alive' or 'Discover')
+    for _, pattern in _NOISE_PATTERNS:
+        if pattern.search(title_lower) and not pattern.search(requested_lower):
             score -= 0.35
             break
 
