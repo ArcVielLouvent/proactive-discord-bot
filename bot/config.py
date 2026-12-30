@@ -55,6 +55,7 @@ def _parse_str_tuple(value: str | None, default: tuple[str, ...]) -> tuple[str, 
 @dataclass(frozen=True)
 class Settings:
     discord_token: str
+    bot_name: str = "Yume"
     command_prefix: str = "!"
     llm_api_key: str = ""
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -83,6 +84,7 @@ class Settings:
 
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
+            bot_name=os.getenv("BOT_NAME", "Yume").strip() or "Yume",
             command_prefix=os.getenv("COMMAND_PREFIX", "!").strip() or "!",
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
             llm_base_url=os.getenv(
