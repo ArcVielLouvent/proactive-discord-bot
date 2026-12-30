@@ -21,10 +21,9 @@ plugins:
       - "ytsearch:\"%ISRC%\""
       - "ytsearch:%QUERY%"
     sources:
-      # Enable via env/config only after providing API credentials for each platform
       spotify: ${SPOTIFY_ENABLED:false}
-      applemusic: ${APPLEMUSIC_ENABLED:false}
-      deezer: ${DEEZER_ENABLED:false}
+      applemusic: false
+      deezer: false
       yandexmusic: false
       flowerytts: false
       youtube: false
