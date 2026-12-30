@@ -74,7 +74,7 @@ class Settings:
     proactive_help_channel_ids: tuple[int, ...] = ()
     proactive_help_delay_seconds: int = 900
     audit_log_channel_id: int | None = None
-    max_tool_iterations: int = 6
+    max_tool_iterations: int = 8
     memory_window_size: int = 10
 
     @classmethod
@@ -106,7 +106,7 @@ class Settings:
             proactive_help_channel_ids=_parse_int_tuple(os.getenv("PROACTIVE_HELP_CHANNEL_IDS")),
             proactive_help_delay_seconds=max(30, _parse_int(os.getenv("PROACTIVE_HELP_DELAY_SECONDS"), 900)),
             audit_log_channel_id=_parse_optional_int(os.getenv("AUDIT_LOG_CHANNEL_ID")),
-            max_tool_iterations=max(1, min(10, _parse_int(os.getenv("MAX_TOOL_ITERATIONS"), 6))),
+            max_tool_iterations=max(1, min(12, _parse_int(os.getenv("MAX_TOOL_ITERATIONS"), 8))),
             memory_window_size=max(2, min(30, _parse_int(os.getenv("MEMORY_WINDOW_SIZE"), 10))),
         )
 

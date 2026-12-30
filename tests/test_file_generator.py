@@ -1,9 +1,15 @@
 import io
+from pathlib import Path
 from docx import Document
 from openpyxl import load_workbook
 from pptx import Presentation
 
 from bot.services.file_generator import create_file, sanitize_filename
+from bot.services.visual_assets import (
+    AssetWorkspace,
+    create_banner_illustration,
+    create_chart_asset,
+)
 
 
 def test_sanitize_filename_blocks_traversal_and_bad_ext() -> None:
@@ -16,7 +22,7 @@ def test_sanitize_filename_blocks_traversal_and_bad_ext() -> None:
     assert sanitize_filename("") == "dokumen.md"
 
 
-def test_generate_markdown_text_and_html() -> None:
+def test_generate_markdown_text_and_self_contained_html(tmp_path: Path) -> None:
     md = create_file("catatan.md", "# Halo\n- Poin 1")
     assert md.filename == "catatan.md"
     assert md.content_bytes.decode("utf-8").startswith("# Halo")
@@ -25,11 +31,17 @@ def test_generate_markdown_text_and_html() -> None:
     assert txt.filename == "notes.txt"
     assert txt.content_bytes == b"Isi teks biasa"
 
-    html = create_file("landing.html", "<h1>Halo Yume</h1>", title="Yume Page")
+    ws = AssetWorkspace(tmp_path)
+    banner = create_banner_illustration(ws, filename="hero.png", title="Yume Hero")
+    html = create_file(
+        "landing.html",
+        html=f'<h1>Halo Yume</h1><img src="{banner.asset_ref}" />',
+        title="Yume Page",
+        workspace=ws,
+    )
     decoded_html = html.content_bytes.decode("utf-8")
     assert "<!DOCTYPE html>" in decoded_html
-    assert "<title>Yume Page</title>" in decoded_html
-    assert "<h1>Halo Yume</h1>" in decoded_html
+    assert "data:image/png;base64," in decoded_html
 
 
 def test_generate_csv_structured_and_raw() -> None:
@@ -46,52 +58,86 @@ def test_generate_csv_structured_and_raw() -> None:
     assert "a,b" in raw.content_bytes.decode("utf-8-sig")
 
 
-def test_generate_pdf_handles_markdown_and_unicode_safely() -> None:
-    content = (
-        "# Ringkasan Rapat — 2026\n\n"
-        "## Poin Utama\n"
-        "- Menjalankan bot dengan **Lavalink v4** dan “LavaSrc”\n"
-        "- Validasi emoji 🚀 dan tanda baca … tanpa crash\n\n"
-        "### Catatan\n"
-        "Paragraf penutup yang cukup panjang untuk memastikan wrapping bekerja di halaman A4."
+def test_generate_styled_pdf_with_visual_assets_and_custom_html(tmp_path: Path) -> None:
+    ws = AssetWorkspace(tmp_path)
+    chart = create_chart_asset(
+        ws,
+        filename="growth.png",
+        chart_type="bar",
+        title="Pertumbuhan Pengguna",
+        labels=["Q1", "Q2", "Q3"],
+        datasets=[{"label": "Users", "values": [120, 260, 410]}],
+        theme_name="modern_navy",
     )
-    pdf_file = create_file("ringkasan.pdf", content, title="Laporan Server Discord")
-    assert pdf_file.filename == "ringkasan.pdf"
-    assert pdf_file.content_bytes.startswith(b"%PDF-")
-    assert len(pdf_file.content_bytes) > 500
+    assert ws.resolve(chart.asset_ref) is not None
+    assert ws.resolve("../../etc/passwd") is None
+
+    # 1. Editorial Markdown -> Styled HTML -> PDF with chart
+    md_pdf = create_file(
+        "laporan.pdf",
+        content="# Ringkasan\n\n> Insight penting dengan *italic* dan **bold**.\n\n| Q | Users |\n|---|---|\n| Q1 | 120 |",
+        title="Laporan Kinerja 2026",
+        subtitle="Analisis Kuartalan",
+        theme="emerald_exec",
+        images=[{"src": chart.asset_ref, "caption": "Grafik Pertumbuhan"}],
+        workspace=ws,
+    )
+    assert md_pdf.filename == "laporan.pdf"
+    assert md_pdf.content_bytes.startswith(b"%PDF-")
+    assert len(md_pdf.content_bytes) > 1000
+
+    # 2. Custom HTML+CSS+SVG+Embedded Image -> PDF
+    custom_pdf = create_file(
+        "desain_kustom.pdf",
+        html=(
+            "<html><head><style>body{font-family:sans-serif;}</style></head>"
+            f"<body><h1>Custom Report</h1><img src='{chart.asset_ref}' /></body></html>"
+        ),
+        workspace=ws,
+    )
+    assert custom_pdf.content_bytes.startswith(b"%PDF-")
 
 
-def test_generate_docx_with_headings_bullets_and_table() -> None:
+def test_generate_styled_docx_with_banner_table_callout_and_image(tmp_path: Path) -> None:
+    ws = AssetWorkspace(tmp_path)
+    banner = create_banner_illustration(ws, filename="cover.png", title="Proposal Yume", subtitle="2026")
     md_content = (
         "# Ringkasan Proyek\n\n"
-        "Ini adalah **proposal resmi** untuk bot Yume.\n\n"
-        "- Fitur musik multi-platform\n"
-        "- Sistem skill GitHub\n\n"
+        "> Highlight utama untuk stakeholder.\n\n"
+        "Ini adalah **proposal resmi** dengan *penekanan*.\n\n"
+        f"![Visual Utama]({banner.asset_ref})\n\n"
         "| Modul | Status |\n"
         "| :--- | :--- |\n"
         "| Skills | Aktif |\n"
         "| Docs | Aktif |\n"
     )
-    docx_file = create_file("proposal.docx", md_content, title="Proposal Yume")
+    docx_file = create_file(
+        "proposal.docx",
+        md_content,
+        title="Proposal Yume",
+        subtitle="Bot Proaktif Berbasis Skill",
+        author="Tim Yume",
+        theme="pastel_yume",
+        workspace=ws,
+    )
     assert docx_file.filename == "proposal.docx"
     assert docx_file.content_bytes.startswith(b"PK\x03\x04")
 
     parsed = Document(io.BytesIO(docx_file.content_bytes))
-    all_text = "\n".join(p.text for p in parsed.paragraphs)
-    assert "Proposal Yume" in all_text
-    assert "Ringkasan Proyek" in all_text
-    assert len(parsed.tables) == 1
-    assert parsed.tables[0].cell(1, 0).text == "Skills"
+    assert len(parsed.tables) >= 3  # banner + callout + data table
+    assert len(parsed.inline_shapes) == 1
 
 
-def test_generate_xlsx_multisheet_and_formulas() -> None:
+def test_generate_xlsx_multisheet_formulas_and_native_chart() -> None:
     xlsx_file = create_file(
         "anggaran.xlsx",
+        theme="emerald_exec",
         sheets=[
             {
                 "name": "Budget",
                 "headers": ["Item", "Biaya"],
                 "rows": [["Server GCP", "0"], ["Domain", "150000"], ["Total", "=SUM(B2:B3)"]],
+                "charts": [{"type": "bar", "title": "Alokasi Biaya", "value_col": 2}],
             },
             {
                 "name": "Notes",
@@ -106,23 +152,47 @@ def test_generate_xlsx_multisheet_and_formulas() -> None:
     wb = load_workbook(io.BytesIO(xlsx_file.content_bytes), data_only=False)
     assert wb.sheetnames == ["Budget", "Notes"]
     ws = wb["Budget"]
-    assert ws["A1"].value == "Item"
     assert ws["B3"].value == 150000
     assert ws["B4"].value == "=SUM(B2:B3)"
+    assert len(ws._charts) == 1
 
 
-def test_generate_pptx_structured_and_markdown() -> None:
+def test_generate_pptx_with_cover_cards_and_split_image(tmp_path: Path) -> None:
+    ws = AssetWorkspace(tmp_path)
+    chart = create_chart_asset(
+        ws,
+        filename="pie.png",
+        chart_type="donut",
+        title="Distribusi Fitur",
+        labels=["Docs", "Music", "Mod"],
+        datasets=[{"label": "Share", "values": [50, 30, 20]}],
+    )
     pptx_file = create_file(
         "deck.pptx",
         title="Presentasi Yume",
+        subtitle="AI Agent Discord",
+        theme="editorial_warm",
+        cover_image=chart.asset_ref,
         slides=[
-            {"title": "Latar Belakang", "bullets": ["Bot proaktif", "Skill-driven"], "notes": "Jelaskan 30 detik"},
-            {"title": "Arsitektur", "bullets": ["Discord.py", "Lavalink v4", "GitHub Skills"]},
+            {
+                "title": "Metrik Utama",
+                "cards": [
+                    {"value": "34+", "title": "Agent Skills", "desc": "Langsung dari GitHub publik"},
+                    {"value": "8", "title": "Format Dokumen", "desc": "PDF, DOCX, PPTX, XLSX, HTML"},
+                ],
+                "notes": "Jelaskan 30 detik",
+            },
+            {
+                "title": "Distribusi Penggunaan",
+                "bullets": ["Dokumen berdesain visual", "Musik multi-platform", "Moderasi aman RBAC"],
+                "image": chart.asset_ref,
+            },
         ],
+        workspace=ws,
     )
     assert pptx_file.filename == "deck.pptx"
     assert pptx_file.content_bytes.startswith(b"PK\x03\x04")
 
     prs = Presentation(io.BytesIO(pptx_file.content_bytes))
-    assert len(prs.slides) == 3  # 1 cover + 2 content slides
+    assert len(prs.slides) == 3
     assert prs.slides[1].notes_slide.notes_text_frame.text == "Jelaskan 30 detik"

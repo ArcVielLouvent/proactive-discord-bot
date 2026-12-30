@@ -32,25 +32,7 @@ _TEXT_RESOURCE_EXTENSIONS = {
     ".xml",
     ".csv",
 }
-_MAX_EXTRACT_FILE_BYTES = 2 * 1024 * 1024  # 2 MB per file cap (keeps GCP e2-micro disk lean)
-
-# Deterministic routing rules to guarantee synced GitHub skills are actually loaded for matching tasks
-_SKILL_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("pdf", (".pdf", " pdf", "pdf ", "laporan", "makalah", "ebook", "e-book", "brosur", "modul", "dokumen riset")),
-    ("docx", (".docx", "docx", " word", "ms word", "proposal", "surat resmi", "undangan", "notulen", "kontrak")),
-    ("pptx", (".pptx", "pptx", "powerpoint", "slide", "presentasi", "pitch deck", "deck")),
-    ("xlsx", (".xlsx", "xlsx", "excel", "spreadsheet", "anggaran", "budget", "keuangan", "tracker")),
-    (
-        "theme-factory",
-        ("desain", "design", "menarik", "estetik", "cantik", "visual", "tema", "warna", "layout", "infografis", "gambar"),
-    ),
-    ("canvas-design", ("poster", "flyer", "infografis", "visual", "desain menarik")),
-    ("frontend-design", (".html", "landing page", "halaman web", "ui ", "web page", "website")),
-    ("doc-coauthoring", ("proposal", "spesifikasi", "spec", "prd", "rfc", "whitepaper")),
-    ("internal-comms", ("pengumuman", "announcement", "memo", "newsletter", "status update")),
-    ("brainstorming", ("brainstorm", "ide proyek", "cari ide", "konsep")),
-    ("systematic-debugging", ("debug", "error ini", "kenapa bug", "troubleshoot")),
-)
+_MAX_EXTRACT_FILE_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -243,7 +225,7 @@ def _collect_resources(skill_dir: Path) -> tuple[str, ...]:
 
 
 class SkillRegistry:
-    """Loads, caches, syncs, and auto-routes Agent Skills (SKILL.md) from public GitHub repos & local dir."""
+    """Loads, caches, and syncs Agent Skills (SKILL.md) from public GitHub repos & local dir."""
 
     def __init__(
         self,
@@ -382,29 +364,6 @@ class SkillRegistry:
                 return sk
         return None
 
-    def detect_relevant_skills(self, user_text: str, *, max_skills: int = 2) -> list[str]:
-        """Deterministically detect matching loaded skills so the LLM cannot silently skip them."""
-        lower = f" {(user_text or '').lower()} "
-        selected: list[str] = []
-
-        # 1. Explicit mention of any loaded skill ID (e.g. "pakai skill frontend-design")
-        for skill_id in self._skills:
-            if re.search(rf"\b{re.escape(skill_id)}\b", lower) and skill_id not in selected:
-                selected.append(skill_id)
-                if len(selected) >= max_skills:
-                    return selected
-
-        # 2. Intent keyword routing (PDF, DOCX, PPTX, XLSX, visual design, etc.)
-        for skill_id, keywords in _SKILL_TRIGGERS:
-            if skill_id not in self._skills or skill_id in selected:
-                continue
-            if any(kw in lower for kw in keywords):
-                selected.append(skill_id)
-                if len(selected) >= max_skills:
-                    return selected
-
-        return selected
-
     def load_skill_instructions(self, name_or_id: str, max_chars: int = 12000) -> str:
         skill = self.get_skill(name_or_id)
         if skill is None:
@@ -415,36 +374,27 @@ class SkillRegistry:
         _, description, body = parse_skill_markdown(raw_text, fallback_name=skill.name)
         body_trimmed = body[:max_chars]
         if len(body) > max_chars:
-            body_trimmed += "\n\n...(instruksi dipotong karena panjang; gunakan read_skill_resource jika butuh detail)"
+            body_trimmed += "\n\n...(instruksi dipotong; gunakan read_skill_resource jika butuh detail)"
 
-        resource_block = (
-            ", ".join(skill.resources[:20])
-            if skill.resources
-            else "(tidak ada file tambahan)"
-        )
+        resource_block = ", ".join(skill.resources[:20]) if skill.resources else "(tidak ada file tambahan)"
         return (
-            f"### Skill Aktif: {skill.name} (`{skill.skill_id}`)\n"
+            f"### Skill Dimuat: {skill.name} (`{skill.skill_id}`)\n"
             f"Sumber: {skill.source_repo} ({skill.source_url})\n"
             f"Deskripsi: {description}\n"
-            f"File pendukung tersedia (`read_skill_resource`): {resource_block}\n"
-            f"Adaptasi Eksekusi Yume (PENTING): Terapkan standar desain, tipografi, struktur, dan kualitas dari "
-            f"skill ini menggunakan tool `search_images` (untuk mengambil gambar relevan dari web) dan "
-            f"`generate_file` (dengan `html_content` HTML+CSS penuh untuk `.pdf`/`.html`, `theme`, `images`, "
-            f"`charts`, `slides`, `sheets`). JANGAN keluarkan dokumen teks polos tanpa desain.\n\n"
+            f"File pendukung tersedia (`read_skill_resource`): {resource_block}\n\n"
+            f"### Jembatan Eksekusi Visual & Dokumen Yume (WAJIB IKUTI):\n"
+            f"- Terapkan standar desain, struktur, tipografi, dan hierarki informasi dari skill ini.\n"
+            f"- **Visual & Gambar**: Panggil `search_images` (foto publik asli), `create_chart` (grafik data), "
+            f"dan/atau `create_banner` (banner cover grafis) terlebih dahulu untuk mendapat handle `asset://...`.\n"
+            f"- **Untuk `.pdf`**: Kirim parameter `html` berisi desain HTML5 + CSS3 lengkap (WeasyPrint mendukung "
+            f"`@page`, Flexbox/Grid, cover page, kartu KPI, tabel bergaya, inline `<svg>`, dan `<img src=\"asset://...\">`), "
+            f"ATAU isi `content` + `theme` + `cover_image` + `images`. JANGAN kirim teks polos mentah!\n"
+            f"- **Untuk `.docx`**: Gunakan `title`, `subtitle`, `theme`, `cover_image`, tabel Markdown, callout `>`, "
+            f"dan sisipkan gambar lewat `![caption](asset://...)` atau parameter `images`.\n"
+            f"- **Untuk `.pptx`**: Gunakan array `slides` dengan variasi layout (`image`, `cards`, `bullets`, `notes`), "
+            f"`theme`, dan `cover_image`.\n"
+            f"- **Untuk `.xlsx`**: Gunakan `sheets`, formula Excel (`=SUM(...)`), `theme`, dan `charts` native.\n\n"
             f"---\n{body_trimmed}"
-        )
-
-    def build_preloaded_skills_prompt(self, skill_ids: list[str], max_chars_each: int = 4500) -> str:
-        blocks: list[str] = []
-        for sid in skill_ids:
-            if self.get_skill(sid) is not None:
-                blocks.append(self.load_skill_instructions(sid, max_chars=max_chars_each))
-        if not blocks:
-            return ""
-        return (
-            "## INSTRUKSI SKILL YANG SUDAH DIMUAT OTOMATIS UNTUK TUGAS INI\n"
-            "Ikuti standar dan prinsip kualitas dari skill berikut:\n\n"
-            + "\n\n".join(blocks)
         )
 
     def read_skill_resource(self, name_or_id: str, relative_path: str, max_chars: int = 10000) -> str:
@@ -475,7 +425,7 @@ class SkillRegistry:
         if not self._skills:
             return ""
         lines = [
-            "Daftar Skill Terintegrasi (panggil `load_skill` untuk skill lain yang belum dimuat otomatis):"
+            "Daftar Skill Terintegrasi (WAJIB panggil `load_skill` terlebih dahulu saat permintaan user cocok):"
         ]
         for sk in list(self._skills.values())[:max_skills]:
             short_desc = sk.description[:150]

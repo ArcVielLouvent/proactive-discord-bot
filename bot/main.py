@@ -13,6 +13,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
 )
+# Silence noisy fontTools / matplotlib / weasyprint subsetting logs
+for _noisy in ("fontTools", "fontTools.subset", "weasyprint", "matplotlib", "PIL"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 COGS = (
@@ -79,16 +83,13 @@ class ProactiveBot(commands.Bot):
             await self.load_extension(ext)
             logger.info("Cog dimuat: %s", ext)
 
-        # Load cached/local skills and sync from public GitHub repos if cache is empty or stale
         self.skills.load_from_disk()
         sync_status = await self.skills.sync(force=False)
         logger.info("Skill Registry siap: %d skill aktif (%s)", self.skills.count, sync_status)
 
-        # Sync global commands as fallback
         synced = await self.tree.sync()
         logger.info("Slash commands global tersinkronisasi: %d perintah", len(synced))
 
-        # Connect Lavalink in background so wavelink retries never block Discord gateway login
         music_cog = self.get_cog("MusicCog")
         if music_cog is not None:
             music_cog.start_lavalink_background()  # type: ignore[attr-defined]

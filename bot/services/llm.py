@@ -13,23 +13,30 @@ SYSTEM_PROMPT = (
     "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
     "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
     "- Saat menolak aksi karena izin kurang atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
-    "Aturan penggunaan Sistem Skill & Tool:\n"
-    "1. SKILL-FIRST WORKFLOW: Jika permintaan user cocok dengan skill yang ada di Daftar Skill "
-    "(mis. membuat dokumen Word `docx`, Excel `xlsx`, PowerPoint `pptx`, `pdf`, `doc-coauthoring`, "
-    "`internal-comms`, `frontend-design`, `brainstorming`, `writing-plans`, `systematic-debugging`, dll.), "
-    "WAJIB panggil `load_skill` terlebih dahulu agar kamu mengikuti panduan/standar ahli dari skill tersebut. "
-    "Jika butuh file referensi tambahan dari skill, panggil `read_skill_resource`.\n"
-    "2. Pembuatan Dokumen & File: Gunakan `generate_file` untuk menghasilkan file asli siap unduh "
-    "(`.docx`, `.xlsx`, `.pptx`, `.pdf`, `.md`, `.csv`, `.txt`, `.html`) atau `summarize_channel_history` "
-    "untuk merangkum diskusi channel.\n"
-    "3. Musik: jika user memberi URL langsung, isi `raw_url`. Jika user mendeskripsikan lagu secara NLP "
-    "(mis. 'putar opening Frieren Yoasobi'), ekstrak `artist` dan `track` resmi seakurat mungkin. "
-    "Jika permintaan sangat samar (mis. 'putar lagu galau'), set `ambiguous=true`.\n"
-    "4. Web Search: untuk informasi terkini atau fakta web, gunakan `web_search`, lalu gunakan "
-    "`read_webpage` pada URL paling relevan bila user butuh ringkasan mendalam isi halaman.\n"
-    "5. Moderasi & manajemen server (buat/hapus channel, timeout/kick/ban, purge, role): panggil tool "
-    "yang sesuai. Jangan pernah berpura-pura aksi sudah dieksekusi sebelum tool berjalan.\n"
-    "6. Jangan mengarang fakta atau link. Jika tool gagal atau izin ditolak, sampaikan secara jujur."
+    "Aturan Wajib Sistem Skill, Visual & Pembuatan Dokumen:\n"
+    "1. SKILL-FIRST WORKFLOW: Setiap kali user meminta pembuatan dokumen (`.pdf`, `.docx`, `.pptx`, "
+    "`.xlsx`, `.html`) atau tugas desain/planning/komunikasi/engineering, WAJIB panggil `load_skill` "
+    "lebih dulu (`pdf`, `docx`, `pptx`, `xlsx`, `frontend-design`, `doc-coauthoring`, `internal-comms`, "
+    "`brainstorming`, dll.) sebelum memanggil `generate_file`.\n"
+    "2. DOKUMEN HARUS BERDESAIN & VISUAL (ANTI-POLOS):\n"
+    "   - JANGAN pernah membuat PDF/DOCX/PPTX polos berisi teks mentah saja.\n"
+    "   - Jika user meminta gambar, grafik, ilustrasi, atau desain menarik: panggil `search_images` "
+    "(untuk foto/gambar nyata dari web), `create_chart` (untuk grafik/diagram data), dan/atau "
+    "`create_banner` (untuk banner cover grafis) lebih dulu agar mendapat handle `asset://...`.\n"
+    "   - Untuk `.pdf`: SANGAT DISARANKAN menulis desain lengkap lewat parameter `html` (HTML5 + CSS3 "
+    "berkualitas majalah/laporan eksekutif dengan `@page`, cover header, kartu highlight/KPI, tabel "
+    "rapi, inline `<svg>` diagram/ikon, dan `<img src=\"asset://...\">` yang sudah dibuat). "
+    "Atau jika memakai `content` Markdown, wajib isi `title`, `subtitle`, `theme`, `cover_image`, dan `images`.\n"
+    "   - Untuk `.docx`: isi `title`, `subtitle`, `theme`, `cover_image`, tabel, callout `>`, dan "
+    "sisipkan gambar dengan `![caption](asset://...)` atau `images`.\n"
+    "   - Untuk `.pptx`: isi `title`, `subtitle`, `theme`, `cover_image`, dan array `slides` dengan "
+    "variasi layout (`image`, `cards`, `bullets`, `notes`).\n"
+    "   - Untuk `.xlsx`: isi `sheets` multi-sheet dengan formula (`=SUM(...)`), `theme`, dan `charts`.\n"
+    "3. Musik: jika user memberi URL langsung, isi `raw_url`. Jika mendeskripsikan lagu secara NLP, "
+    "ekstrak `artist` dan `track` resmi seakurat mungkin. Jika terlalu samar, set `ambiguous=true`.\n"
+    "4. Web Search: untuk info terkini/riset, gunakan `web_search` dan `read_webpage`.\n"
+    "5. Moderasi & server management: panggil tool terkait; jangan pernah mengklaim selesai sebelum tool berjalan.\n"
+    "6. Jangan mengarang fakta atau link. Jika tool gagal atau izin ditolak, sampaikan jujur."
 )
 
 
@@ -64,15 +71,15 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "load_skill",
             "description": (
-                "Memuat instruksi lengkap (SKILL.md) dari sebuah skill sebelum mengeksekusi tugas "
-                "pembuatan dokumen, desain, komunikasi, atau engineering."
+                "WAJIB dipanggil lebih dulu untuk memuat instruksi lengkap (SKILL.md) sebelum membuat dokumen "
+                "(.pdf/.docx/.pptx/.xlsx/.html), desain, komunikasi, atau engineering."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "skill_name": {
                         "type": "string",
-                        "description": "Nama atau skill_id yang ingin dimuat (mis. 'docx', 'pptx', 'xlsx', 'pdf').",
+                        "description": "Nama atau skill_id yang ingin dimuat (mis. 'pdf', 'docx', 'pptx', 'xlsx', 'frontend-design').",
                     },
                 },
                 "required": ["skill_name"],
@@ -90,7 +97,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "skill_name": {"type": "string", "description": "Nama atau skill_id."},
                     "relative_path": {
                         "type": "string",
-                        "description": "Path file relatif di dalam skill (sesuai daftar yang muncul dari load_skill).",
+                        "description": "Path file relatif di dalam skill.",
                     },
                 },
                 "required": ["skill_name", "relative_path"],
@@ -103,6 +110,116 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "sync_skills",
             "description": "Menyinkronkan ulang daftar skill terbaru dari repo GitHub publik (khusus admin/Manage Server).",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_images",
+            "description": (
+                "Mencari dan mengunduh foto/gambar relevan dari web (Wikimedia Commons / DuckDuckGo) ke workspace "
+                "untuk disematkan di PDF, DOCX, PPTX, atau HTML via handle `asset://...`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Kata kunci gambar dalam bahasa Inggris/Indonesia yang deskriptif.",
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": "Jumlah gambar yang diunduh (1-4).",
+                        "default": 2,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_chart",
+            "description": (
+                "Membuat gambar grafik data berkualitas tinggi (bar, horizontal_bar, line, pie, donut) "
+                "dan menyimpannya sebagai `asset://...` untuk disematkan di PDF, DOCX, PPTX, atau HTML."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "Nama file PNG grafik, mis. 'tren_penjualan.png'."},
+                    "chart_type": {
+                        "type": "string",
+                        "enum": ["bar", "horizontal_bar", "line", "pie", "donut"],
+                        "default": "bar",
+                    },
+                    "title": {"type": "string", "description": "Judul grafik."},
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Label kategori sumbu X atau irisan pie.",
+                    },
+                    "datasets": {
+                        "type": "array",
+                        "description": "Daftar seri data: [{label: '2026', values: [10, 20, 30]}].",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {"type": "string"},
+                                "values": {"type": "array", "items": {"type": "number"}},
+                            },
+                            "required": ["values"],
+                        },
+                    },
+                    "theme": {
+                        "type": "string",
+                        "enum": [
+                            "modern_navy",
+                            "editorial_warm",
+                            "emerald_exec",
+                            "minimal_mono",
+                            "pastel_yume",
+                            "dark_tech",
+                        ],
+                        "default": "modern_navy",
+                    },
+                    "x_label": {"type": "string"},
+                    "y_label": {"type": "string"},
+                },
+                "required": ["filename", "chart_type", "title", "labels", "datasets"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_banner",
+            "description": (
+                "Membuat gambar banner cover grafis modern (gradien + elemen geometris) sebagai `asset://...` "
+                "untuk cover dokumen PDF/DOCX/PPTX."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "Nama file PNG, mis. 'cover.png'."},
+                    "title": {"type": "string", "description": "Judul utama pada banner."},
+                    "subtitle": {"type": "string", "description": "Subjudul singkat opsional."},
+                    "theme": {
+                        "type": "string",
+                        "enum": [
+                            "modern_navy",
+                            "editorial_warm",
+                            "emerald_exec",
+                            "minimal_mono",
+                            "pastel_yume",
+                            "dark_tech",
+                        ],
+                        "default": "modern_navy",
+                    },
+                },
+                "required": ["filename", "title"],
+            },
         },
     },
     {
@@ -143,7 +260,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_file",
             "description": (
-                "Membuat file dokumen siap unduh (.docx, .xlsx, .pptx, .pdf, .md, .csv, .txt, .html) "
+                "Membuat file dokumen berdesain profesional & kaya visual "
+                "(.pdf via WeasyPrint HTML/CSS, .docx, .pptx, .xlsx, .html, .md, .csv, .txt) "
                 "dan mengirimkannya langsung ke chat Discord."
             ),
             "parameters": {
@@ -151,32 +269,68 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "filename": {
                         "type": "string",
-                        "description": "Nama file dengan ekstensi (.docx, .xlsx, .pptx, .pdf, .md, .csv, .txt, .html).",
+                        "description": "Nama file dengan ekstensi (.pdf, .docx, .pptx, .xlsx, .html, .md, .csv, .txt).",
+                    },
+                    "html": {
+                        "type": "string",
+                        "description": (
+                            "KHUSUS .pdf atau .html: Kode HTML5 + CSS3 lengkap untuk desain kustom berkualitas majalah "
+                            "(mendukung @page, Flexbox/Grid, kartu KPI, inline <svg>, dan <img src='asset://...'>). "
+                            "Sangat disarankan untuk .pdf agar tampilan desain benar-benar menarik!"
+                        ),
                     },
                     "content": {
                         "type": "string",
                         "description": (
-                            "Isi lengkap dokumen dalam Markdown terstruktur (untuk .docx/.pdf/.md/.txt), "
-                            "HTML (untuk .html), atau fallback slide/CSV."
+                            "Isi dokumen dalam Markdown terstruktur (untuk .docx, .md, .txt, atau fallback .pdf/.pptx). "
+                            "Dapat menyisipkan gambar dengan ![caption](asset://namafile.png)."
                         ),
                     },
-                    "title": {
+                    "title": {"type": "string", "description": "Judul utama dokumen/presentasi/sheet."},
+                    "subtitle": {"type": "string", "description": "Subjudul atau tagline cover dokumen."},
+                    "author": {"type": "string", "description": "Nama penulis/organisasi/tanggal pada metadata cover."},
+                    "theme": {
                         "type": "string",
-                        "description": "Judul dokumen/presentasi/sheet utama (opsional).",
+                        "enum": [
+                            "modern_navy",
+                            "editorial_warm",
+                            "emerald_exec",
+                            "minimal_mono",
+                            "pastel_yume",
+                            "dark_tech",
+                        ],
+                        "description": "Palet warna desain profesional dokumen.",
+                        "default": "modern_navy",
+                    },
+                    "cover_image": {
+                        "type": "string",
+                        "description": "Handle gambar cover (`asset://...`) dari search_images/create_banner.",
+                    },
+                    "images": {
+                        "type": "array",
+                        "description": "Daftar gambar/grafik untuk disematkan ke dokumen: [{src: 'asset://...', caption: '...'}].",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "src": {"type": "string"},
+                                "caption": {"type": "string"},
+                            },
+                            "required": ["src"],
+                        },
                     },
                     "headers": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Header kolom untuk file .csv atau .xlsx single-sheet.",
+                        "description": "Header kolom untuk .csv atau .xlsx single-sheet.",
                     },
                     "rows": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "string"}},
-                        "description": "Baris data untuk .csv atau .xlsx (mendukung formula Excel seperti '=SUM(B2:B5)').",
+                        "description": "Baris data untuk .csv atau .xlsx (mendukung formula '=SUM(...)').",
                     },
                     "sheets": {
                         "type": "array",
-                        "description": "Daftar multi-sheet khusus .xlsx: [{name, headers, rows}].",
+                        "description": "Daftar multi-sheet khusus .xlsx: [{name, headers, rows, charts}].",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -186,18 +340,58 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                                     "type": "array",
                                     "items": {"type": "array", "items": {"type": "string"}},
                                 },
+                                "charts": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "type": {"type": "string", "enum": ["bar", "line", "pie"]},
+                                            "title": {"type": "string"},
+                                            "value_col": {"type": "integer"},
+                                            "end_col": {"type": "integer"},
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    "charts": {
+                        "type": "array",
+                        "description": "Grafik native Excel untuk single-sheet .xlsx: [{type, title, value_col, end_col}].",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {"type": "string", "enum": ["bar", "line", "pie"]},
+                                "title": {"type": "string"},
+                                "value_col": {"type": "integer"},
+                                "end_col": {"type": "integer"},
                             },
                         },
                     },
                     "slides": {
                         "type": "array",
-                        "description": "Daftar slide terstruktur khusus .pptx: [{title, bullets, notes}].",
+                        "description": (
+                            "Daftar slide terstruktur khusus .pptx: "
+                            "[{title, bullets, image ('asset://...'), cards ([{title, value, desc}]), notes}]."
+                        ),
                         "items": {
                             "type": "object",
                             "properties": {
                                 "title": {"type": "string"},
                                 "bullets": {"type": "array", "items": {"type": "string"}},
                                 "body": {"type": "string"},
+                                "image": {"type": "string", "description": "Handle `asset://...` untuk split layout."},
+                                "cards": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "title": {"type": "string"},
+                                            "value": {"type": "string"},
+                                            "desc": {"type": "string"},
+                                        },
+                                    },
+                                },
                                 "notes": {"type": "string"},
                             },
                         },
