@@ -19,7 +19,10 @@ _SCAM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("scam-nitro", re.compile(r"(free|claim|gift)\s+(discord\s+)?nitro", re.IGNORECASE)),
     ("scam-steam", re.compile(r"(free|claim)\s+steam\s+(gift|card|wallet)", re.IGNORECASE)),
     ("scam-airdrop", re.compile(r"(claim|free)\s+(crypto|usdt|sol|eth)?\s*airdrop", re.IGNORECASE)),
-    ("phish-domain", re.compile(r"https?://[^\s]*(disc0rd|dlscord|discorcl|steamcommunlty|steancommunity)", re.IGNORECASE)),
+    (
+        "phish-domain",
+        re.compile(r"https?://[^\s]*(disc0rd|dlscord|discorcl|steamcommunlty|steancommunity)", re.IGNORECASE),
+    ),
 )
 
 _QUESTION_STARTERS = (
@@ -111,6 +114,8 @@ class ProactiveCog(commands.Cog):
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
 
+        bot_name = self.bot.settings.bot_name
+
         # 1. Layer-1 Auto-Moderation (zero LLM tokens)
         if self.bot.settings.proactive_automod_enabled and not message.author.guild_permissions.manage_messages:
             scam_reason = self.guard.check_scam(message.content)
@@ -118,8 +123,8 @@ class ProactiveCog(commands.Cog):
                 try:
                     await message.delete()
                     await message.channel.send(
-                        f"{message.author.mention} maaf ya, pesanmu aku hapus otomatis "
-                        f"karena terdeteksi indikasi scam/phishing (`{scam_reason}`).",
+                        f"Maaf ya {message.author.mention}, pesan tadi terpaksa {bot_name} hapus otomatis "
+                        f"karena terdeteksi indikasi spam/scam (`{scam_reason}`).",
                         delete_after=12,
                     )
                 except discord.HTTPException:
@@ -129,7 +134,7 @@ class ProactiveCog(commands.Cog):
             if self.guard.record_and_check_flood(message.guild.id, message.author.id):
                 try:
                     await message.channel.send(
-                        f"{message.author.mention} pelan-pelan kirim pesannya ya, jangan spam/flood di sini.",
+                        f"Pelan-pelan ya {message.author.mention}, chat-nya terlalu cepat (deteksi flood).",
                         delete_after=8,
                     )
                 except discord.HTTPException:
@@ -138,7 +143,6 @@ class ProactiveCog(commands.Cog):
 
         # 2. Unanswered Question Helper for configured #help channels
         if message.channel.id in self.bot.settings.proactive_help_channel_ids:
-            # Any new message cancels the previous unanswered timer
             self._cancel_help_task(message.channel.id)
             if self.guard.looks_like_question(message.content) and (
                 not self.bot.user or self.bot.user not in message.mentions

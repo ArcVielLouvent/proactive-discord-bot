@@ -1,13 +1,7 @@
 import pytest
 
 from bot.config import Settings
-from bot.services.llm import AGENT_TOOLS, SYSTEM_PROMPT, ChannelMemory, split_discord_message
-
-
-def test_yume_persona_in_system_prompt() -> None:
-    assert "Yume" in SYSTEM_PROMPT
-    assert "cewek" in SYSTEM_PROMPT.lower()
-    assert "'aku'" in SYSTEM_PROMPT
+from bot.services.llm import AGENT_TOOLS, SYSTEM_PROMPT, ChannelMemory, build_system_prompt, split_discord_message
 
 
 def test_agent_tools_schema_integrity() -> None:
@@ -21,6 +15,16 @@ def test_agent_tools_schema_integrity() -> None:
         assert fn["description"]
         assert fn["parameters"]["type"] == "object"
         assert "properties" in fn["parameters"]
+
+
+def test_yume_persona_prompt_and_default_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BOT_NAME", raising=False)
+    settings = Settings.from_env(load_file=False)
+    assert settings.bot_name == "Yume"
+    assert "Yume" in SYSTEM_PROMPT
+    assert "cewek" in SYSTEM_PROMPT.lower()
+    custom_prompt = build_system_prompt("Yume-chan")
+    assert "Yume-chan" in custom_prompt
 
 
 def test_split_discord_message_respects_limit() -> None:

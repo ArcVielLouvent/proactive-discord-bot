@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file
-from bot.services.llm import SYSTEM_PROMPT, split_discord_message
+from bot.services.llm import build_system_prompt, split_discord_message
 from bot.services.web_search import format_search_results
 from bot.ui.confirm_view import ConfirmActionView
 from bot.ui.music_view import TrackDisambiguationView
@@ -34,7 +34,7 @@ def _strip_bot_mention(content: str, bot_id: int | None) -> str:
 
 
 class AgentCog(commands.Cog):
-    """Yume's LLM tool-calling orchestrator for Q&A, Search, File Gen, Music NLP, and Server Mgmt."""
+    """Yume's LLM tool-calling orchestrator for Q&A, Web Search, File Gen, Music NLP, and Server Mgmt."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -88,7 +88,7 @@ class AgentCog(commands.Cog):
                 lines.append(f"[{ts}] {msg.author.display_name}: {msg.content.strip()[:400]}")
 
         if not lines:
-            return "Belum ada riwayat pesan teks yang bisa aku rangkum di channel ini.", None
+            return "Belum ada riwayat pesan teks yang bisa aku rangkum di channel ini nih.", None
 
         lines.reverse()
         transcript = "\n".join(lines)[:12000]
@@ -102,13 +102,16 @@ class AgentCog(commands.Cog):
             [
                 {
                     "role": "system",
-                    "content": "Kamu adalah Yume, notulis yang ramah, ringkas, objektif, dan terstruktur.",
+                    "content": (
+                        f"Kamu adalah {self.bot.settings.bot_name}, asisten cewek yang rapi, "
+                        "objektif, dan terstruktur saat membuat notulensi diskusi."
+                    ),
                 },
                 {"role": "user", "content": prompt},
             ],
             use_tools=False,
         )
-        summary_text = (summary_msg.content or "Ringkasan belum tersedia.").strip()
+        summary_text = (summary_msg.content or "Maaf, ringkasannya belum berhasil dibuat.").strip()
 
         if output_format == "chat":
             return summary_text, None
@@ -122,7 +125,9 @@ class AgentCog(commands.Cog):
 
         generated = create_file(target_name, summary_text, title="Ringkasan Diskusi Channel")
         dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
-        return f"Ini ya! Ringkasan dari **{len(lines)} pesan terakhir** sudah aku siapkan (`{generated.filename}`):", dfile
+        return (
+            f"Ini dia ringkasan dari **{len(lines)} pesan terakhir** yang sudah aku rapikan (`{generated.filename}`):"
+        ), dfile
 
     async def run_agent(
         self,
@@ -136,8 +141,9 @@ class AgentCog(commands.Cog):
     ) -> None:
         channel_id = getattr(channel, "id", 0)
         history = self.bot.memory.get(channel_id)
+        system_prompt = build_system_prompt(self.bot.settings.bot_name)
 
-        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         messages.extend(history)
         messages.append({"role": "user", "content": f"[{author.display_name}]: {user_text}"})
 
@@ -148,7 +154,7 @@ class AgentCog(commands.Cog):
             assistant_msg = await self.bot.llm.complete(messages, use_tools=True)
 
             if not assistant_msg.tool_calls:
-                final_text = (assistant_msg.content or "Maaf ya, aku belum nemu respons yang pas.").strip()
+                final_text = (assistant_msg.content or "Maaf ya, aku belum bisa menghasilkan respons kali ini.").strip()
                 if proactive_prefix:
                     final_text = f"{proactive_prefix}\n\n{final_text}"
                 self.bot.memory.add(channel_id, "user", user_text)
@@ -206,7 +212,7 @@ class AgentCog(commands.Cog):
                         rows=args.get("rows"),
                     )
                     dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
-                    reply_text = f"Sudah jadi ya! Ini file `{generated.filename}` untukmu:"
+                    reply_text = f"Sudah jadi nih! File `{generated.filename}` bisa langsung kamu unduh:"
                     self.bot.memory.add(channel_id, "user", user_text)
                     self.bot.memory.add(channel_id, "assistant", reply_text)
                     await self._send_reply(channel=channel, reply_to=reply_to, content=reply_text, file=dfile)
@@ -250,7 +256,7 @@ class AgentCog(commands.Cog):
                         await self._send_reply(
                             channel=channel,
                             reply_to=reply_to,
-                            content="Fitur musik hanya tersedia di dalam server ya.",
+                            content="Fitur musik cuma tersedia di server ya.",
                         )
                         return
                     text = await music_cog.control_playback(guild, str(args.get("action", "now_playing")))
@@ -268,7 +274,7 @@ class AgentCog(commands.Cog):
                         await self._send_reply(
                             channel=channel,
                             reply_to=reply_to,
-                            content="Aksi kelola server cuma bisa dijalankan di dalam server ya.",
+                            content="Aksi manajemen server hanya bisa aku jalankan di dalam server ya.",
                         )
                         return
 
@@ -327,12 +333,13 @@ class AgentCog(commands.Cog):
                     )
 
         final_msg = await self.bot.llm.complete(messages, use_tools=False)
-        final_text = (final_msg.content or "Selesai aku proses ya!").strip()
+        final_text = (final_msg.content or "Sudah aku proses ya!").strip()
         self.bot.memory.add(channel_id, "user", user_text)
         self.bot.memory.add(channel_id, "assistant", final_text)
         await self._send_reply(channel=channel, reply_to=reply_to, content=final_text)
 
     async def answer_proactively(self, message: discord.Message) -> None:
+        bot_name = self.bot.settings.bot_name
         async with message.channel.typing():
             await self.run_agent(
                 guild=message.guild,
@@ -340,7 +347,9 @@ class AgentCog(commands.Cog):
                 author=message.author,
                 user_text=message.content,
                 reply_to=message,
-                proactive_prefix="*(Hai, aku lihat pertanyaan ini belum ada yang jawab—aku bantu carikan jawabannya ya!)*",
+                proactive_prefix=(
+                    f"*(Belum ada yang sempat jawab nih, jadi {bot_name} bantu carikan jawabannya ya:)*"
+                ),
             )
 
     @commands.Cog.listener()
@@ -348,7 +357,6 @@ class AgentCog(commands.Cog):
         if message.author.bot or not self.bot.user:
             return
 
-        # Skip scam messages that ProactiveCog handles & deletes
         proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
         if (
             self.bot.settings.proactive_automod_enabled
@@ -371,9 +379,10 @@ class AgentCog(commands.Cog):
 
         user_text = _strip_bot_mention(message.content, self.bot.user.id)
         if not user_text:
+            bot_name = self.bot.settings.bot_name
             await message.reply(
-                "Hai! Aku Yume ✨ Ada yang bisa aku bantu? Kamu bisa minta aku putar musik, "
-                "cari info web, bikinin file, rangkum chat, atau bantu urus server."
+                f"Halo! {bot_name} di sini~ Ada yang bisa aku bantu? "
+                "Kamu bisa minta aku putar musik, cari info dari web, bikin file, atau bantu kelola server."
             )
             return
 
@@ -389,7 +398,7 @@ class AgentCog(commands.Cog):
         except Exception as exc:
             logger.exception("Error saat menjalankan agent")
             try:
-                await message.reply(f"Maaf ya, ada kendala waktu aku memproses permintaanmu: `{exc}`")
+                await message.reply(f"Aduh, ada kendala waktu aku memproses permintaanmu: `{exc}`")
             except discord.HTTPException:
                 pass
 
@@ -406,17 +415,17 @@ class AgentCog(commands.Cog):
                 )
         except Exception as exc:
             logger.exception("Error pada !ask")
-            await ctx.reply(f"Maaf ya, ada kendala: `{exc}`")
+            await ctx.reply(f"Aduh, ada kendala: `{exc}`")
 
     @app_commands.command(
         name="ask",
-        description="Ngobrol atau minta bantuan Yume (web search, buat file, musik NLP, kelola server).",
+        description="Ngobrol atau minta bantuan Yume (search web, buat file, musik NLP, atau kelola server).",
     )
-    @app_commands.describe(prompt="Permintaan kamu untuk Yume dalam bahasa alami")
+    @app_commands.describe(prompt="Permintaan kamu dalam bahasa alami")
     async def slash_ask(self, interaction: discord.Interaction, prompt: str) -> None:
         await interaction.response.defer()
         if not interaction.channel:
-            await interaction.followup.send("Channel tidak valid ya.")
+            await interaction.followup.send("Channel tidak valid.")
             return
         try:
             await self.run_agent(
@@ -426,10 +435,10 @@ class AgentCog(commands.Cog):
                 user_text=prompt,
                 reply_to=None,
             )
-            await interaction.followup.send("Selesai ya! Balasan Yume sudah dikirim di channel.", ephemeral=True)
+            await interaction.followup.send("Sudah aku proses ya!", ephemeral=True)
         except Exception as exc:
             logger.exception("Error pada /ask")
-            await interaction.followup.send(f"Maaf ya, ada kendala: `{exc}`", ephemeral=True)
+            await interaction.followup.send(f"Aduh, ada kendala: `{exc}`", ephemeral=True)
 
 
 async def setup(bot: ProactiveBot) -> None:

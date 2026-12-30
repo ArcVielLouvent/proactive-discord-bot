@@ -43,6 +43,7 @@ def _parse_int_tuple(value: str | None) -> tuple[int, ...]:
 @dataclass(frozen=True)
 class Settings:
     discord_token: str
+    bot_name: str = "Yume"
     command_prefix: str = "!"
     llm_api_key: str = ""
     llm_base_url: str = "https://api.groq.com/openai/v1"
@@ -65,6 +66,7 @@ class Settings:
 
         return cls(
             discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
+            bot_name=os.getenv("BOT_NAME", "Yume").strip() or "Yume",
             command_prefix=os.getenv("COMMAND_PREFIX", "!").strip() or "!",
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip(),
