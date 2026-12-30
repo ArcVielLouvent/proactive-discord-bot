@@ -4,11 +4,11 @@ from docx import Document
 from openpyxl import load_workbook
 from pptx import Presentation
 
-from bot.services.file_generator import create_file, sanitize_filename
-from bot.services.media import FetchedImage, normalize_image_bytes, render_chart_png
+from bot.services.file_generator import _inline_remote_images_in_html, create_file, sanitize_filename
+from bot.services.media import FetchedImage, _build_header_profiles, normalize_image_bytes, render_chart_png
 
 
-def _sample_fetched_image(url: str = "https://example.com/hero.png") -> FetchedImage:
+def _sample_fetched_image(url: str = "https://example.com/hero.png?a=1&b=2") -> FetchedImage:
     raw_buf = io.BytesIO()
     Image.new("RGB", (320, 180), (37, 99, 235)).save(raw_buf, format="PNG")
     data, mime, w, h = normalize_image_bytes(raw_buf.getvalue())
@@ -23,6 +23,28 @@ def test_sanitize_filename_blocks_traversal_and_bad_ext() -> None:
     assert sanitize_filename("proposal.docx") == "proposal.docx"
     assert sanitize_filename("script.exe", default_ext=".txt") == "script.txt"
     assert sanitize_filename("") == "dokumen.md"
+
+
+def test_media_header_profiles_avoid_avif_and_support_wikimedia() -> None:
+    wiki_profiles = _build_header_profiles("https://upload.wikimedia.org/wikipedia/commons/a/ab/Test.jpg")
+    assert "YumeDiscordBot" in wiki_profiles[0]["User-Agent"]
+    assert "image/avif" not in wiki_profiles[0]["Accept"]
+
+    web_profiles = _build_header_profiles("https://example.com/photo.jpg")
+    assert "Referer" in web_profiles[0]
+    assert "image/avif" not in web_profiles[0]["Accept"]
+
+
+def test_inline_html_unescapes_entities_and_drops_unreachable_imgs() -> None:
+    img = _sample_fetched_image("https://example.com/hero.png?a=1&b=2")
+    raw_html = (
+        '<img src="https://example.com/hero.png?a=1&amp;b=2" alt="ok" />'
+        '<img src="https://broken.example.invalid/missing.png" alt="bad" />'
+    )
+    out, count = _inline_remote_images_in_html(raw_html, {img.url: img})
+    assert count == 1
+    assert "data:image/png;base64," in out
+    assert "broken.example.invalid" not in out
 
 
 def test_render_chart_png_all_types() -> None:
@@ -135,8 +157,8 @@ def test_generate_docx_with_banner_callout_table_image_and_chart() -> None:
     assert docx_file.embedded_charts == 1
 
     parsed = Document(io.BytesIO(docx_file.content_bytes))
-    assert len(parsed.tables) >= 3  # banner + callout + data table
-    assert len(parsed.inline_shapes) == 2  # 1 image + 1 chart
+    assert len(parsed.tables) >= 3
+    assert len(parsed.inline_shapes) == 2
 
 
 def test_generate_xlsx_multisheet_formulas_and_chart() -> None:
@@ -191,9 +213,9 @@ def test_generate_pptx_themed_with_image_stats_and_chart() -> None:
     )
     assert pptx_file.filename == "deck.pptx"
     assert pptx_file.content_bytes.startswith(b"PK\x03\x04")
-    assert pptx_file.embedded_images == 2  # cover + slide 1
+    assert pptx_file.embedded_images == 2
     assert pptx_file.embedded_charts == 1
 
     prs = Presentation(io.BytesIO(pptx_file.content_bytes))
-    assert len(prs.slides) == 4  # cover + 2 content/section + 1 chart slide
+    assert len(prs.slides) == 4
     assert prs.slides[1].notes_slide.notes_text_frame.text == "Jelaskan 30 detik"

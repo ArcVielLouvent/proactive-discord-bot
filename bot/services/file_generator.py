@@ -80,6 +80,7 @@ _INLINE_TOKEN_RE = re.compile(
 )
 _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
 _HTML_IMG_SRC_RE = re.compile(r"""(<img\b[^>]*\bsrc=["'])(https?://[^"']+)(["'])""", re.IGNORECASE)
+_HTML_FULL_IMG_TAG_RE = re.compile(r"""<img\b[^>]*\bsrc=["'](https?://[^"']+)["'][^>]*\/?>""", re.IGNORECASE)
 _ORDERED_LIST_RE = re.compile(r"^\d+\.\s+(.*)$")
 _MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:\-|\+]+\|?$")
 
@@ -289,20 +290,27 @@ def _parse_markdown_table_block(lines: list[str]) -> list[list[str]]:
     return parsed_rows
 
 
+def _lookup_image(image_map: dict[str, FetchedImage], raw_url: str) -> FetchedImage | None:
+    cleaned = html_lib.unescape((raw_url or "").strip())
+    return image_map.get(cleaned) or image_map.get((raw_url or "").strip())
+
+
 def _inline_remote_images_in_html(html_str: str, image_map: dict[str, FetchedImage]) -> tuple[str, int]:
-    """Replace remote http(s) <img src> with inlined base64 data URIs so WeasyPrint renders reliably."""
+    """Replace remote http(s) <img src> with base64 data URIs; remove unreachable external <img> tags cleanly."""
     inlined_count = 0
 
     def _repl(match: re.Match[str]) -> str:
         nonlocal inlined_count
         prefix, url, suffix = match.group(1), match.group(2), match.group(3)
-        fetched = image_map.get(url)
+        fetched = _lookup_image(image_map, url)
         if fetched is not None:
             inlined_count += 1
             return f"{prefix}{fetched.to_data_uri()}{suffix}"
         return match.group(0)
 
     updated = _HTML_IMG_SRC_RE.sub(_repl, html_str)
+    # Remove any remaining unreachable remote <img> tags so WeasyPrint doesn't stall or draw broken icons
+    updated = _HTML_FULL_IMG_TAG_RE.sub("", updated)
     return updated, inlined_count
 
 
@@ -322,12 +330,10 @@ def _build_designed_html(
     doc_title = (title or "Dokumen Yume").strip()
     doc_subtitle = (subtitle or "").strip()
 
-    # Mode 1: Custom full HTML/CSS crafted by the LLM using loaded skills
     if html_content and html_content.strip():
         custom = html_content.strip()
         custom, inlined = _inline_remote_images_in_html(custom, image_map)
 
-        # Append any explicitly provided charts if the HTML didn't already embed them
         extra_blocks: list[str] = []
         for chart_title, png_bytes in chart_pngs:
             b64 = base64.b64encode(png_bytes).decode("ascii")
@@ -339,10 +345,9 @@ def _build_designed_html(
                 f'{html_lib.escape(chart_title)}</figcaption></figure>'
             )
 
-        # Append any explicitly supplied images not yet referenced in custom HTML
         for img_spec in images or []:
             u = str(img_spec.get("url") or "").strip()
-            fetched = image_map.get(u)
+            fetched = _lookup_image(image_map, u)
             if fetched and fetched.to_data_uri() not in custom and u not in custom:
                 cap = html_lib.escape(str(img_spec.get("caption") or ""))
                 inlined += 1
@@ -377,18 +382,19 @@ def _build_designed_html(
             if "</head>" in custom.lower():
                 custom = re.sub(r"</head>", f"{page_css}\n</head>", custom, count=1, flags=re.IGNORECASE)
             else:
-                custom = f"<!DOCTYPE html><html lang=\"id\"><head><meta charset=\"utf-8\" />{page_css}</head><body>{custom}</body></html>"
+                custom = (
+                    f'<!DOCTYPE html><html lang="id"><head><meta charset="utf-8" />{page_css}</head>'
+                    f"<body>{custom}</body></html>"
+                )
 
         return custom, inlined
 
-    # Mode 2: Rich Designed Publication Template from Markdown + Images + Charts
     body_html = md_lib.markdown(
         content or "",
         extensions=["tables", "fenced_code", "sane_lists", "nl2br"],
     )
     body_html, inlined_in_md = _inline_remote_images_in_html(body_html, image_map)
 
-    # Separate cover image vs gallery/inline images
     hero_img_html = ""
     extra_figures: list[str] = []
     used_image_count = inlined_in_md
@@ -397,11 +403,10 @@ def _build_designed_html(
         url = str(img_spec.get("url") or "").strip()
         caption = str(img_spec.get("caption") or "").strip()
         placement = str(img_spec.get("placement") or "").strip().lower()
-        fetched = image_map.get(url)
+        fetched = _lookup_image(image_map, url)
         if fetched is None:
             continue
 
-        # Skip if already embedded inline in markdown
         if fetched.to_data_uri() in body_html:
             continue
 
@@ -797,7 +802,7 @@ def _generate_pdf_fpdf_fallback(
     image_map: dict[str, FetchedImage],
     chart_pngs: list[tuple[str, bytes]],
 ) -> GeneratedFile:
-    """Styled fpdf2 fallback when WeasyPrint native libs are unavailable (e.g., local Windows dev)."""
+    """Styled fpdf2 fallback when WeasyPrint native libs are unavailable."""
     pdf = FPDF(orientation="P", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.set_margins(left=15, top=15, right=15)
@@ -822,7 +827,6 @@ def _generate_pdf_fpdf_fallback(
     pr, pg, pb = _hex_rgb(palette.primary)
     ar, ag, ab = _hex_rgb(palette.accent)
 
-    # Colored top banner
     pdf.set_fill_color(pr, pg, pb)
     pdf.rect(0, 0, 210, 34, style="F")
     pdf.set_fill_color(ar, ag, ab)
@@ -842,7 +846,7 @@ def _generate_pdf_fpdf_fallback(
     embedded_imgs = 0
     for img_spec in (images or [])[:4]:
         u = str(img_spec.get("url") or "").strip()
-        fetched = image_map.get(u)
+        fetched = _lookup_image(image_map, u)
         if fetched:
             try:
                 pdf.image(io.BytesIO(fetched.data), x=25, w=160)
@@ -927,7 +931,6 @@ def generate_pdf(
     img_dict = image_map or {}
     charts_list = chart_pngs or []
 
-    # Detect if LLM passed full HTML directly inside `content`
     resolved_html = html_content
     if not resolved_html and content and any(tag in content.lower() for tag in ("<html", "<style", "<div class=")):
         resolved_html = content
@@ -1028,7 +1031,7 @@ def _docx_embed_image(doc: Document, img_bytes: bytes, caption: str, palette: Th
             crun.font.color.rgb = DocxRGBColor(*_hex_rgb(palette.muted))
         return True
     except Exception as exc:
-        logger.debug("Gagal menyisipkan gambar ke DOCX: %s", exc)
+        logger.warning("Gagal menyisipkan gambar ke DOCX: %s", exc)
         return False
 
 
@@ -1063,7 +1066,6 @@ def generate_docx(
         section.bottom_margin = Cm(1.8)
         section.left_margin = Cm(2.0)
         section.right_margin = Cm(2.0)
-        # Running footer
         footer_p = section.footer.paragraphs[0]
         footer_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         frun = footer_p.add_run(f"{(title or Path(safe_name).stem)}  •  Disusun oleh Yume")
@@ -1075,7 +1077,6 @@ def generate_docx(
     normal_style.font.size = Pt(10.5)
     normal_style.font.color.rgb = ink_rgb
 
-    # Styled Cover Banner Box
     doc_title = (title or Path(safe_name).stem.replace("_", " ").title()).strip()
     banner = doc.add_table(rows=1, cols=1)
     banner.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -1116,14 +1117,14 @@ def generate_docx(
     embedded_imgs = 0
     used_urls: set[str] = set()
 
-    # Hero / cover image if provided
     if images:
         first_spec = images[0]
         first_url = str(first_spec.get("url") or "").strip()
-        if first_url in img_dict:
-            if _docx_embed_image(doc, img_dict[first_url].data, str(first_spec.get("caption") or ""), palette):
+        fetched_first = _lookup_image(img_dict, first_url)
+        if fetched_first is not None:
+            if _docx_embed_image(doc, fetched_first.data, str(first_spec.get("caption") or ""), palette):
                 embedded_imgs += 1
-                used_urls.add(first_url)
+                used_urls.add(fetched_first.url)
 
     lines = (content or "").replace("\r\n", "\n").split("\n")
     idx = 0
@@ -1133,18 +1134,17 @@ def generate_docx(
             idx += 1
             continue
 
-        # Inline Markdown image ![caption](url)
         img_match = _MD_IMAGE_RE.fullmatch(line)
         if img_match:
             cap, url = img_match.group(1).strip(), img_match.group(2).strip()
-            if url in img_dict:
-                if _docx_embed_image(doc, img_dict[url].data, cap, palette):
+            fetched_inline = _lookup_image(img_dict, url)
+            if fetched_inline is not None:
+                if _docx_embed_image(doc, fetched_inline.data, cap, palette):
                     embedded_imgs += 1
-                    used_urls.add(url)
+                    used_urls.add(fetched_inline.url)
             idx += 1
             continue
 
-        # Markdown table block
         if line.startswith("|") and "|" in line[1:]:
             table_lines: list[str] = []
             while idx < len(lines) and lines[idx].strip().startswith("|"):
@@ -1177,7 +1177,6 @@ def generate_docx(
                 doc.add_paragraph().paragraph_format.space_after = Pt(4)
             continue
 
-        # Blockquote -> styled callout box
         if line.startswith(">"):
             quote_lines: list[str] = []
             while idx < len(lines) and lines[idx].strip().startswith(">"):
@@ -1215,20 +1214,19 @@ def generate_docx(
             _add_formatted_runs(p, line, base_color=ink_rgb)
         idx += 1
 
-    # Remaining images & charts gallery
-    remaining_imgs = [
-        spec
-        for spec in (images or [])
-        if str(spec.get("url") or "").strip() in img_dict
-        and str(spec.get("url") or "").strip() not in used_urls
-    ]
+    remaining_imgs = []
+    for spec in images or []:
+        u = str(spec.get("url") or "").strip()
+        fetched = _lookup_image(img_dict, u)
+        if fetched is not None and fetched.url not in used_urls:
+            remaining_imgs.append((fetched, str(spec.get("caption") or "")))
+
     if remaining_imgs or charts_list:
         vh = doc.add_heading("Visual & Grafik Pendukung", level=2)
         for r in vh.runs:
             r.font.color.rgb = secondary_rgb
-        for spec in remaining_imgs:
-            u = str(spec.get("url") or "").strip()
-            if _docx_embed_image(doc, img_dict[u].data, str(spec.get("caption") or ""), palette):
+        for fetched, cap in remaining_imgs:
+            if _docx_embed_image(doc, fetched.data, cap, palette):
                 embedded_imgs += 1
         for chart_title, png_bytes in charts_list:
             _docx_embed_image(doc, png_bytes, chart_title, palette)
@@ -1266,8 +1264,12 @@ def _coerce_excel_cell(value: Any) -> Any:
 
 
 def _populate_worksheet(ws: Any, headers: list[str], rows: list[list[Any]], palette: ThemePalette) -> None:
-    header_fill = PatternFill(start_color=palette.primary.lstrip("#"), end_color=palette.primary.lstrip("#"), fill_type="solid")
-    zebra_fill = PatternFill(start_color=palette.surface.lstrip("#"), end_color=palette.surface.lstrip("#"), fill_type="solid")
+    header_fill = PatternFill(
+        start_color=palette.primary.lstrip("#"), end_color=palette.primary.lstrip("#"), fill_type="solid"
+    )
+    zebra_fill = PatternFill(
+        start_color=palette.surface.lstrip("#"), end_color=palette.surface.lstrip("#"), fill_type="solid"
+    )
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     body_font = Font(name="Calibri", size=10.5, color="111827")
     bold_font = Font(name="Calibri", size=10.5, bold=True, color="111827")
@@ -1364,7 +1366,6 @@ def generate_xlsx(
 
         _populate_worksheet(ws, resolved_headers, resolved_rows, palette)
 
-    # Add native Excel charts sheet if charts specs were supplied
     charts_added = 0
     if charts:
         chart_ws = wb.create_sheet(title="Charts")
@@ -1455,7 +1456,6 @@ def _add_fitted_pptx_picture(
     box_w: float,
     box_h: float,
 ) -> None:
-    """Insert an image into a PPTX bounding box while preserving its natural aspect ratio."""
     aspect = (img_w / img_h) if (img_w > 0 and img_h > 0) else (16.0 / 9.0)
     box_aspect = box_w / box_h
     if aspect >= box_aspect:
@@ -1516,23 +1516,21 @@ def generate_pptx(
     embedded_imgs = 0
     used_urls: set[str] = set()
 
-    # Optional cover image
     cover_img: FetchedImage | None = None
     for spec in images or []:
         u = str(spec.get("url") or "").strip()
-        if u in img_dict:
-            cover_img = img_dict[u]
-            used_urls.add(u)
+        fetched = _lookup_image(img_dict, u)
+        if fetched is not None:
+            cover_img = fetched
+            used_urls.add(fetched.url)
             break
 
-    # 1. Cover Slide
     cover_title = (title or Path(safe_name).stem.replace("_", " ").title()).strip()
     cover = prs.slides.add_slide(blank_layout)
     cfill = cover.background.fill
     cfill.solid()
     cfill.fore_color.rgb = primary_c
 
-    # Left vertical accent bar
     vbar = cover.shapes.add_shape(MSO_SHAPE.RECTANGLE, PptxInches(0), PptxInches(0), PptxInches(0.28), PptxInches(7.5))
     vbar.fill.solid()
     vbar.fill.fore_color.rgb = accent_c
@@ -1575,16 +1573,14 @@ def generate_pptx(
         )
         embedded_imgs += 1
 
-    # Pool of unused images for slides that didn't explicitly specify image_url
-    unused_pool = [
-        img_dict[str(spec.get("url") or "").strip()]
-        for spec in (images or [])
-        if str(spec.get("url") or "").strip() in img_dict
-        and str(spec.get("url") or "").strip() not in used_urls
-    ]
+    unused_pool = []
+    for spec in images or []:
+        u = str(spec.get("url") or "").strip()
+        fetched = _lookup_image(img_dict, u)
+        if fetched is not None and fetched.url not in used_urls:
+            unused_pool.append(fetched)
     pool_idx = 0
 
-    # 2. Content Slides
     for idx, slide_data in enumerate(parsed_slides, start=1):
         slide = prs.slides.add_slide(blank_layout)
         layout_mode = str(slide_data.get("layout") or "").strip().lower()
@@ -1607,13 +1603,13 @@ def generate_pptx(
         fill.solid()
         fill.fore_color.rgb = bg_c
 
-        # Top accent stripe
-        bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, PptxInches(0), PptxInches(0), PptxInches(13.333), PptxInches(0.14))
+        bar = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, PptxInches(0), PptxInches(0), PptxInches(13.333), PptxInches(0.14)
+        )
         bar.fill.solid()
         bar.fill.fore_color.rgb = accent_c
         bar.line.fill.background()
 
-        # Slide title
         t_box = slide.shapes.add_textbox(PptxInches(0.75), PptxInches(0.45), PptxInches(11.8), PptxInches(0.95))
         ttf = t_box.text_frame
         ttf.word_wrap = True
@@ -1623,22 +1619,21 @@ def generate_pptx(
         tp.font.bold = True
         tp.font.color.rgb = title_c
 
-        # Subtle divider line under title
-        divider = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, PptxInches(0.75), PptxInches(1.38), PptxInches(2.2), PptxInches(0.05))
+        divider = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, PptxInches(0.75), PptxInches(1.38), PptxInches(2.2), PptxInches(0.05)
+        )
         divider.fill.solid()
         divider.fill.fore_color.rgb = accent_c
         divider.line.fill.background()
 
-        # Resolve slide image (explicit or from unused gallery pool)
         slide_img: FetchedImage | None = None
         explicit_url = str(slide_data.get("image_url") or "").strip()
-        if explicit_url and explicit_url in img_dict:
-            slide_img = img_dict[explicit_url]
-        elif pool_idx < len(unused_pool):
+        if explicit_url:
+            slide_img = _lookup_image(img_dict, explicit_url)
+        if slide_img is None and pool_idx < len(unused_pool):
             slide_img = unused_pool[pool_idx]
             pool_idx += 1
 
-        # Optional KPI stat cards
         stats = slide_data.get("stats") or []
         content_top = 1.65
         if isinstance(stats, list) and stats:
@@ -1667,7 +1662,6 @@ def generate_pptx(
                 lp.font.color.rgb = muted_c
             content_top = 3.1
 
-        # Body / bullets (two-column if slide_img is present)
         bullets = [_strip_inline_markdown(str(b)) for b in (slide_data.get("bullets") or []) if str(b).strip()]
         body_text = _strip_inline_markdown(str(slide_data.get("body") or "").strip())
         if body_text and not bullets:
@@ -1709,7 +1703,6 @@ def generate_pptx(
             )
             embedded_imgs += 1
 
-        # Footer & slide number
         fl_box = slide.shapes.add_textbox(PptxInches(0.75), PptxInches(6.95), PptxInches(8.5), PptxInches(0.35))
         flp = fl_box.text_frame.paragraphs[0]
         flp.text = cover_title[:65]
@@ -1727,13 +1720,14 @@ def generate_pptx(
         if notes:
             slide.notes_slide.notes_text_frame.text = notes
 
-    # 3. Dedicated Chart Slides for any generated visual charts
     for chart_title, png_bytes in charts_list:
         cslide = prs.slides.add_slide(blank_layout)
         cslide.background.fill.solid()
         cslide.background.fill.fore_color.rgb = bg_c
 
-        bar = cslide.shapes.add_shape(MSO_SHAPE.RECTANGLE, PptxInches(0), PptxInches(0), PptxInches(13.333), PptxInches(0.14))
+        bar = cslide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, PptxInches(0), PptxInches(0), PptxInches(13.333), PptxInches(0.14)
+        )
         bar.fill.solid()
         bar.fill.fore_color.rgb = accent_c
         bar.line.fill.background()
@@ -1778,19 +1772,19 @@ def _collect_all_image_urls(
 ) -> list[str]:
     urls: list[str] = []
     for spec in images or []:
-        u = str(spec.get("url") or "").strip()
+        u = html_lib.unescape(str(spec.get("url") or "").strip())
         if u:
             urls.append(u)
     for sl in slides or []:
-        u = str(sl.get("image_url") or "").strip()
+        u = html_lib.unescape(str(sl.get("image_url") or "").strip())
         if u:
             urls.append(u)
     for match in _MD_IMAGE_RE.finditer(content or ""):
-        urls.append(match.group(2).strip())
+        urls.append(html_lib.unescape(match.group(2).strip()))
     for match in _HTML_IMG_SRC_RE.finditer(html_content or ""):
-        urls.append(match.group(2).strip())
+        urls.append(html_lib.unescape(match.group(2).strip()))
     for match in _HTML_IMG_SRC_RE.finditer(content or ""):
-        urls.append(match.group(2).strip())
+        urls.append(html_lib.unescape(match.group(2).strip()))
     return urls
 
 
@@ -1911,7 +1905,9 @@ async def create_file_async(
         images=images,
         slides=slides,
     )
-    image_map = await fetch_images_map(urls, max_images=8)
+    image_map = await fetch_images_map(urls, max_images=10)
+    if urls and not image_map:
+        logger.warning("Semua %d URL gambar gagal diunduh untuk file '%s'", len(urls), filename)
     return await asyncio.to_thread(
         create_file,
         filename,

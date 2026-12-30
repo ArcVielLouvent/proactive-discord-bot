@@ -5,7 +5,14 @@ import logging
 from collections import defaultdict, deque
 from typing import Any
 
-from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    InternalServerError,
+    RateLimitError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,16 +27,18 @@ SYSTEM_PROMPT = (
     "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
     "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
     "- Saat menolak aksi karena izin kurang atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
-    "Aturan Sistem Skill, Desain Visual & Pembuatan Dokumen (WAJIB DIPATUHI):\n"
+    "Aturan Sistem Skill, Gambar Web, Desain Visual & Pembuatan Dokumen (WAJIB DIPATUHI):\n"
     "1. SKILL-FIRST: Jika skill yang relevan sudah dimuat otomatis di bagian bawah prompt, WAJIB ikuti "
     "standar kualitas, desain, dan struktur dari skill tersebut. Jika butuh skill lain dari Daftar Skill, "
     "panggil `load_skill` terlebih dahulu.\n"
-    "2. MENAMPILKAN GAMBAR DI CHAT DISCORD:\n"
-    "   - Discord TIDAK me-render Markdown gambar `![alt](url)` di pesan chat!\n"
-    "   - Saat user meminta mencari, menampilkan, atau mengirim gambar/foto dari web langsung di chat Discord "
-    "(tanpa meminta file PDF/DOCX/PPTX), WAJIB panggil `send_web_image` agar bot mengunduh dan melampirkannya "
-    "langsung sebagai attachment Embed asli.\n"
-    "3. DESAIN MENARIK & GAMBAR NYATA DI DOKUMEN (ANTI-POLOS):\n"
+    "2. MENAMPILKAN GAMBAR DARI WEB LANGSUNG DI CHAT DISCORD:\n"
+    "   - Saat user meminta mencari, menampilkan, atau mengirim gambar/foto dari web di chat "
+    "(mis. 'tampilkan gambar kucing', 'cari foto Borobudur', 'lihat gambar dari https://...'), "
+    "WAJIB panggil tool `display_web_images`! Bot akan mengunduh gambarnya lalu mengunggah langsung sebagai "
+    "attachment Embed di Discord agar pasti tampil tanpa error hotlink/proxy.\n"
+    "   - JANGAN pernah menulis sintaks Markdown `![alt](url)` di chat Discord (Discord tidak merendernya) "
+    "dan jangan pernah bilang kamu tidak bisa menampilkan gambar dari web.\n"
+    "3. DESAIN MENARIK & GAMBAR NYATA DALAM DOKUMEN (ANTI-POLOS):\n"
     "   - JANGAN pernah membuat PDF/DOCX/PPTX berupa teks polos atau dump Markdown mentah.\n"
     "   - Saat user meminta dokumen/slide/laporan disertai gambar, ilustrasi, atau desain menarik, "
     "WAJIB panggil `search_images` terlebih dahulu (1-2 query spesifik berbahasa Inggris/Indonesia) "
@@ -51,7 +60,8 @@ SYSTEM_PROMPT = (
     "seakurat mungkin. Set `ambiguous=true` jika permintaan sangat samar.\n"
     "5. Web Search: untuk info terkini, gunakan `web_search` lalu `read_webpage` bila butuh ringkasan mendalam.\n"
     "6. Moderasi & server management: panggil tool yang sesuai; jangan berpura-pura aksi selesai sebelum tool berjalan.\n"
-    "7. Jangan mengarang fakta atau URL gambar palsu—selalu ambil URL gambar dari hasil `search_images` atau `send_web_image`."
+    "7. Jangan mengarang fakta atau URL gambar palsu—selalu ambil URL gambar dari hasil `search_images` "
+    "atau link asli yang diberikan user."
 )
 
 
@@ -153,7 +163,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "search_images",
             "description": (
-                "Mencari gambar publik berkualitas di web (DuckDuckGo Images / Wikipedia / Wikimedia Commons) "
+                "Mencari URL gambar publik berkualitas di web (DuckDuckGo / Wikimedia Commons / Openverse / Wikipedia) "
                 "untuk disisipkan ke dokumen PDF, DOCX, PPTX, atau HTML."
             ),
             "parameters": {
@@ -176,31 +186,34 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "send_web_image",
+            "name": "display_web_images",
             "description": (
-                "Mencari (atau mengunduh dari URL langsung) gambar dari web lalu menampilkannya langsung "
-                "di chat Discord sebagai attachment Embed asli. Gunakan tool ini setiap kali user minta "
-                "tampilkan/cari/kirim gambar atau foto di Discord."
+                "Mengunduh gambar dari web (berdasarkan pencarian `query` atau daftar `image_urls` langsung) "
+                "lalu menampilkannya langsung di chat Discord sebagai attachment Embed agar selalu muncul."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Kata kunci gambar yang dicari di web (mis. 'Gunung Bromo sunrise').",
+                        "description": "Kata kunci gambar yang dicari jika user tidak memberi URL gambar langsung.",
                     },
-                    "url": {
-                        "type": "string",
-                        "description": "URL gambar langsung (opsional, jika user memberikan link gambar tertentu).",
+                    "image_urls": {
+                        "type": "array",
+                        "description": "Daftar URL gambar langsung jika user memberi link gambar spesifik.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string"},
+                                "caption": {"type": "string"},
+                            },
+                            "required": ["url"],
+                        },
                     },
-                    "count": {
+                    "max_results": {
                         "type": "integer",
-                        "description": "Jumlah gambar yang dikirim ke chat (1-4).",
-                        "default": 1,
-                    },
-                    "caption": {
-                        "type": "string",
-                        "description": "Keterangan singkat opsional untuk menyertai gambar.",
+                        "description": "Jumlah gambar yang ditampilkan di chat (1-4).",
+                        "default": 2,
                     },
                 },
                 "required": [],
@@ -615,22 +628,21 @@ def split_discord_message(text: str, limit: int = 1950) -> list[str]:
     return chunks
 
 
-def format_llm_error(exc: Exception) -> str:
-    """Turn raw provider exceptions (e.g. 503 overload / 429 rate limit) into clean user-facing text."""
+def format_user_friendly_llm_error(exc: Exception) -> str:
+    """Turn raw OpenAI/Gemini HTTP 503/429 exceptions into concise Indonesian replies for Discord."""
     status = getattr(exc, "status_code", None)
-    if status == 503:
+    text = str(exc)
+    if status == 503 or "503" in text or "UNAVAILABLE" in text:
         return (
-            "Maaf ya, server AI sedang penuh (error `503 Service Unavailable`) dan semua model cadangan ikut sibuk. "
-            "Coba kirim ulang sebentar lagi ya!"
+            "Server AI (Gemini) lagi padat banget / overload sementara (`503 UNAVAILABLE`). "
+            "Coba kirim ulang 15–30 detik lagi ya!"
         )
-    if status == 429:
+    if status == 429 or "429" in text or "RESOURCE_EXHAUSTED" in text:
         return (
-            "Maaf ya, kuota request API AI lagi kena batas sementara (`429 Rate Limit`). "
-            "Tunggu beberapa detik lalu coba lagi ya!"
+            "Kuota request API AI lagi kena limit sementara (`429 Rate Limit`). "
+            "Tunggu sebentar lalu coba lagi ya!"
         )
-    if status in {500, 502, 504} or isinstance(exc, (APITimeoutError, APIConnectionError)):
-        return "Maaf ya, koneksi ke server AI sempat gangguan sementara. Coba kirim ulang sebentar lagi!"
-    return f"Maaf ya, ada kendala waktu aku memproses permintaanmu: `{str(exc)[:220]}`"
+    return f"Maaf ya, ada kendala waktu aku memproses permintaanmu: `{text[:260]}`"
 
 
 class ChannelMemory:
@@ -659,21 +671,17 @@ class LLMAgentClient:
         api_key: str,
         base_url: str,
         model: str,
-        fallback_models: tuple[str, ...] = (),
         reasoning_effort: str = "",
+        fallback_models: tuple[str, ...] = (),
         max_retries_per_model: int = 2,
-        retry_delay_seconds: float = 1.5,
+        retry_base_delay: float = 1.5,
     ) -> None:
         self.model = model
-        self.fallback_models = tuple(m.strip() for m in fallback_models if m and m.strip() and m.strip() != model)
         self.reasoning_effort = reasoning_effort.strip().lower()
+        self.fallback_models = tuple(m.strip() for m in fallback_models if m.strip() and m.strip() != model)
         self.max_retries_per_model = max(1, max_retries_per_model)
-        self.retry_delay_seconds = max(0.0, retry_delay_seconds)
+        self.retry_base_delay = max(0.0, retry_base_delay)
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=1)
-
-    @property
-    def candidate_models(self) -> list[str]:
-        return [self.model, *self.fallback_models]
 
     async def complete(
         self,
@@ -681,81 +689,57 @@ class LLMAgentClient:
         *,
         use_tools: bool = True,
     ) -> Any:
-        models = self.candidate_models
+        models_to_try = [self.model, *self.fallback_models]
         last_error: Exception | None = None
 
-        for model_idx, model_name in enumerate(models):
-            include_reasoning = self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}
+        for model_idx, model_name in enumerate(models_to_try):
+            kwargs: dict[str, Any] = {
+                "model": model_name,
+                "messages": messages,
+                "temperature": 0.4,
+            }
+            if model_idx == 0 and self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}:
+                kwargs["reasoning_effort"] = self.reasoning_effort
+            if use_tools:
+                kwargs["tools"] = AGENT_TOOLS
+                kwargs["tool_choice"] = "auto"
 
             for attempt in range(self.max_retries_per_model):
-                kwargs: dict[str, Any] = {
-                    "model": model_name,
-                    "messages": messages,
-                    "temperature": 0.4,
-                }
-                if include_reasoning:
-                    kwargs["reasoning_effort"] = self.reasoning_effort
-                if use_tools:
-                    kwargs["tools"] = AGENT_TOOLS
-                    kwargs["tool_choice"] = "auto"
-
                 try:
                     response = await self.client.chat.completions.create(**kwargs)
                     if model_idx > 0:
-                        logger.info("LLM berhasil lewat model cadangan '%s' (utama '%s' sibuk)", model_name, self.model)
+                        logger.info("Fallback model berhasil: %s (menggantikan %s)", model_name, self.model)
                     return response.choices[0].message
-                except APIStatusError as exc:
-                    last_error = exc
-                    status = exc.status_code
+                except (
+                    APIConnectionError,
+                    APITimeoutError,
+                    RateLimitError,
+                    InternalServerError,
+                    APIStatusError,
+                ) as exc:
+                    status = getattr(exc, "status_code", None)
+                    is_transient = isinstance(
+                        exc,
+                        (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError),
+                    ) or (status in _RETRYABLE_STATUS_CODES)
 
-                    if status == 400 and include_reasoning and "reasoning" in str(exc).lower():
-                        include_reasoning = False
-                        continue
-
-                    if status in _RETRYABLE_STATUS_CODES:
-                        has_more_attempts = attempt + 1 < self.max_retries_per_model
-                        if has_more_attempts:
-                            wait = self.retry_delay_seconds * (attempt + 1)
-                            logger.warning(
-                                "Model LLM '%s' mengembalikan HTTP %s (percobaan %d/%d), coba lagi %.1fs...",
-                                model_name,
-                                status,
-                                attempt + 1,
-                                self.max_retries_per_model,
-                                wait,
-                            )
-                            if wait > 0:
-                                await asyncio.sleep(wait)
-                            continue
-
-                        if model_idx + 1 < len(models):
-                            logger.warning(
-                                "Model LLM '%s' sibuk (HTTP %s), beralih ke fallback '%s'...",
-                                model_name,
-                                status,
-                                models[model_idx + 1],
-                            )
-                            break
+                    if not is_transient and model_idx == 0 and status != 404:
                         raise
 
-                    if model_idx > 0 and status == 404 and model_idx + 1 < len(models):
-                        logger.warning("Model fallback '%s' tidak ditemukan (404), lanjut model berikutnya.", model_name)
-                        break
-                    raise
-                except (APITimeoutError, APIConnectionError) as exc:
                     last_error = exc
-                    if attempt + 1 < self.max_retries_per_model:
-                        if self.retry_delay_seconds > 0:
-                            await asyncio.sleep(self.retry_delay_seconds)
+                    logger.warning(
+                        "LLM %s gagal (percobaan %d/%d, status=%s): %s",
+                        model_name,
+                        attempt + 1,
+                        self.max_retries_per_model,
+                        status,
+                        str(exc)[:220],
+                    )
+                    if is_transient and attempt + 1 < self.max_retries_per_model:
+                        if self.retry_base_delay > 0:
+                            await asyncio.sleep(self.retry_base_delay * (attempt + 1))
                         continue
-                    if model_idx + 1 < len(models):
-                        logger.warning(
-                            "Koneksi model '%s' timeout/gagal, beralih ke fallback '%s'...",
-                            model_name,
-                            models[model_idx + 1],
-                        )
-                        break
-                    raise
+                    break
 
         assert last_error is not None
         raise last_error
