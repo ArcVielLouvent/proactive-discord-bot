@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -26,15 +28,145 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+ALONE_DISCONNECT_SECONDS = 15.0
+IDLE_DISCONNECT_SECONDS = 120.0
+ERROR_IDLE_DISCONNECT_SECONDS = 20.0
+FALLBACK_TTL_SECONDS = 300.0
+
+
+def count_human_members(channel: discord.VoiceChannel | discord.StageChannel | None) -> int:
+    """Count non-bot members currently inside a Discord voice/stage channel."""
+    if channel is None:
+        return 0
+    return sum(1 for member in channel.members if not member.bot)
+
+
+def is_youtube_track(track: wavelink.Playable) -> bool:
+    source = str(getattr(track, "source", "") or "").lower()
+    uri = str(getattr(track, "uri", "") or "").lower()
+    return "youtube" in source or "youtu.be" in uri or "youtube.com" in uri
+
+
+def _clean_author(author: str) -> str:
+    return re.sub(r"\s*-\s*topic\s*$", "", (author or "").strip(), flags=re.IGNORECASE).strip()
+
 
 class MusicCog(commands.Cog):
-    """Multi-platform Lavalink + LavaSrc music engine with anti-mismatch NLP resolver."""
+    """Multi-platform Lavalink + LavaSrc music engine with anti-mismatch NLP, SoundCloud fallback, and auto-leave."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
         self._node_connected = False
         self._connect_task: asyncio.Task[None] | None = None
         self._text_channels: dict[int, discord.abc.Messageable] = {}
+        self._alone_tasks: dict[int, asyncio.Task[None]] = {}
+        self._idle_tasks: dict[int, asyncio.Task[None]] = {}
+        self._fallback_tried: dict[tuple[int, str], float] = {}
+
+    async def cog_unload(self) -> None:
+        if self._connect_task and not self._connect_task.done():
+            self._connect_task.cancel()
+        for task in list(self._alone_tasks.values()) + list(self._idle_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._alone_tasks.clear()
+        self._idle_tasks.clear()
+
+    def _cancel_timer(self, mapping: dict[int, asyncio.Task[None]], guild_id: int) -> None:
+        task = mapping.pop(guild_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _clear_guild_fallbacks(self, guild_id: int) -> None:
+        stale = [key for key in self._fallback_tried if key[0] == guild_id]
+        for key in stale:
+            self._fallback_tried.pop(key, None)
+
+    def _mark_fallback_attempted(self, guild_id: int, track_key: str) -> bool:
+        """Return True if fallback has not yet been tried for this track recently, and mark it tried."""
+        now = time.monotonic()
+        expired = [k for k, ts in self._fallback_tried.items() if now - ts > FALLBACK_TTL_SECONDS]
+        for k in expired:
+            self._fallback_tried.pop(k, None)
+
+        key = (guild_id, track_key.lower().strip()[:160])
+        if key in self._fallback_tried:
+            return False
+        self._fallback_tried[key] = now
+        return True
+
+    async def _safe_disconnect(self, guild: discord.Guild, reason_message: str = "") -> bool:
+        self._cancel_timer(self._alone_tasks, guild.id)
+        self._cancel_timer(self._idle_tasks, guild.id)
+        self._clear_guild_fallbacks(guild.id)
+
+        vc = guild.voice_client
+        if vc is None:
+            return False
+
+        if isinstance(vc, wavelink.Player):
+            vc.queue.clear()
+
+        try:
+            await vc.disconnect(force=True)
+        except Exception as exc:
+            logger.warning("Gagal disconnect dari voice di guild %s: %s", guild.id, exc)
+            return False
+
+        if reason_message:
+            channel = self._text_channels.get(guild.id)
+            if channel is not None:
+                try:
+                    await channel.send(reason_message)
+                except discord.HTTPException:
+                    pass
+        return True
+
+    def _schedule_alone_leave(self, guild: discord.Guild, delay: float = ALONE_DISCONNECT_SECONDS) -> None:
+        self._cancel_timer(self._alone_tasks, guild.id)
+
+        async def _worker() -> None:
+            try:
+                await asyncio.sleep(delay)
+                vc = guild.voice_client
+                if vc is None or vc.channel is None:
+                    return
+                if count_human_members(vc.channel) > 0:
+                    return
+                await self._safe_disconnect(
+                    guild,
+                    "Semua orang sudah keluar dari voice channel, jadi aku ikut keluar ya.",
+                )
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._alone_tasks.get(guild.id) is asyncio.current_task():
+                    self._alone_tasks.pop(guild.id, None)
+
+        self._alone_tasks[guild.id] = asyncio.create_task(_worker())
+
+    def _schedule_idle_leave(self, guild: discord.Guild, delay: float = IDLE_DISCONNECT_SECONDS) -> None:
+        self._cancel_timer(self._idle_tasks, guild.id)
+
+        async def _worker() -> None:
+            try:
+                await asyncio.sleep(delay)
+                vc = guild.voice_client
+                if vc is None:
+                    return
+                if isinstance(vc, wavelink.Player) and (vc.playing or not vc.queue.is_empty):
+                    return
+                await self._safe_disconnect(
+                    guild,
+                    "Tidak ada lagu yang diputar lagi, aku izin keluar dari voice channel dulu ya.",
+                )
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._idle_tasks.get(guild.id) is asyncio.current_task():
+                    self._idle_tasks.pop(guild.id, None)
+
+        self._idle_tasks[guild.id] = asyncio.create_task(_worker())
 
     def is_lavalink_connected(self) -> bool:
         for node in wavelink.Pool.nodes.values():
@@ -98,10 +230,135 @@ class MusicCog(commands.Cog):
             await asyncio.sleep(0.5)
         return self.is_lavalink_connected()
 
+    async def _try_soundcloud_fallback(
+        self,
+        player: wavelink.Player,
+        failed_track: wavelink.Playable,
+    ) -> wavelink.Playable | None:
+        if not player.guild or not is_youtube_track(failed_track):
+            return None
+
+        track_key = failed_track.identifier or failed_track.title or failed_track.uri or ""
+        if not track_key or not self._mark_fallback_attempted(player.guild.id, track_key):
+            return None
+
+        clean_title = (failed_track.title or "").strip()
+        clean_author = _clean_author(failed_track.author or "")
+        queries: list[str] = []
+        if clean_title and clean_author and clean_author.lower() not in clean_title.lower():
+            queries.append(f"scsearch:{clean_title} {clean_author}")
+        if clean_title:
+            queries.append(f"scsearch:{clean_title}")
+
+        found: list[wavelink.Playable] = []
+        for sq in queries:
+            try:
+                res = await wavelink.Playable.search(sq, source=None)
+                if isinstance(res, wavelink.Playlist):
+                    found = list(res.tracks[:8])
+                elif res:
+                    found = list(res[:8])
+                if found:
+                    break
+            except Exception as exc:
+                logger.debug("SoundCloud fallback search '%s' gagal: %s", sq, exc)
+
+        if not found:
+            return None
+
+        intent = MusicIntent(artist=clean_author, track=clean_title, fallback_query=clean_title)
+        candidates = [
+            MusicCandidate(
+                title=t.title,
+                author=t.author,
+                uri=t.uri or "",
+                length_ms=t.length,
+                source=str(t.source),
+                raw=t,
+            )
+            for t in found
+        ]
+        ranked = rank_candidates(candidates, intent, original_query=clean_title)
+        best_cand, best_score = ranked[0]
+        if best_score < 0.35 or not isinstance(best_cand.raw, wavelink.Playable):
+            return None
+
+        if player.channel is None or count_human_members(player.channel) == 0:
+            return None
+
+        await player.play(best_cand.raw)
+        return best_cand.raw
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        guild = member.guild
+        if self.bot.user is None:
+            return
+
+        # Case 1: Bot itself disconnected or moved to another voice channel
+        if member.id == self.bot.user.id:
+            if after.channel is None:
+                self._cancel_timer(self._alone_tasks, guild.id)
+                self._cancel_timer(self._idle_tasks, guild.id)
+                self._clear_guild_fallbacks(guild.id)
+                return
+            if count_human_members(after.channel) == 0:
+                self._schedule_alone_leave(guild, ALONE_DISCONNECT_SECONDS)
+            else:
+                self._cancel_timer(self._alone_tasks, guild.id)
+            return
+
+        # Case 2: Human member joined/left the bot's current voice channel
+        if member.bot:
+            return
+
+        vc = guild.voice_client
+        if vc is None or vc.channel is None:
+            return
+
+        bot_channel = vc.channel
+        if before.channel != bot_channel and after.channel != bot_channel:
+            return
+
+        if count_human_members(bot_channel) == 0:
+            self._schedule_alone_leave(guild, ALONE_DISCONNECT_SECONDS)
+        else:
+            self._cancel_timer(self._alone_tasks, guild.id)
+
     @commands.Cog.listener()
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
         self._node_connected = True
         logger.info("Lavalink node siap: %s (resumed=%s)", payload.node.identifier, payload.resumed)
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_start(self, payload: wavelink.TrackStartEventPayload) -> None:
+        player = payload.player
+        if player is None or player.guild is None:
+            return
+        self._cancel_timer(self._idle_tasks, player.guild.id)
+        if player.channel is not None and count_human_members(player.channel) == 0:
+            self._schedule_alone_leave(player.guild, ALONE_DISCONNECT_SECONDS)
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload) -> None:
+        player = payload.player
+        if player is None or player.guild is None:
+            return
+
+        reason = str(getattr(payload, "reason", "") or "").lower()
+        if reason == "loadfailed":
+            # TrackException handler decides whether to run SoundCloud fallback or leave quickly
+            if player.guild.id not in self._idle_tasks and not player.playing and player.queue.is_empty:
+                self._schedule_idle_leave(player.guild, ERROR_IDLE_DISCONNECT_SECONDS)
+            return
+
+        if not player.playing and player.queue.is_empty:
+            self._schedule_idle_leave(player.guild, IDLE_DISCONNECT_SECONDS)
 
     @commands.Cog.listener()
     async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload) -> None:
@@ -109,23 +366,50 @@ class MusicCog(commands.Cog):
         if player is None or player.guild is None:
             return
 
+        guild = player.guild
         exc_info = payload.exception
         if isinstance(exc_info, dict):
-            err_msg = exc_info.get("message") or exc_info.get("cause") or str(exc_info)
+            err_msg = str(exc_info.get("message") or exc_info.get("cause") or exc_info)
         else:
-            err_msg = getattr(exc_info, "message", None) or str(exc_info)
+            err_msg = str(getattr(exc_info, "message", None) or exc_info)
+        short_err = err_msg.splitlines()[0][:240]
 
-        logger.error("TrackException di guild %s untuk '%s': %s", player.guild.id, payload.track.title, err_msg)
-        channel = self._text_channels.get(player.guild.id) or player.channel
+        logger.error("TrackException di guild %s untuk '%s': %s", guild.id, payload.track.title, short_err)
+        channel = self._text_channels.get(guild.id) or player.channel
+
+        # If everyone already left, disconnect instead of retrying fallback
+        if player.channel is not None and count_human_members(player.channel) == 0:
+            await self._safe_disconnect(guild)
+            return
+
+        # Attempt one automatic SoundCloud fallback for blocked/SABR YouTube tracks
+        fallback_track = await self._try_soundcloud_fallback(player, payload.track)
+        if fallback_track is not None:
+            self._cancel_timer(self._idle_tasks, guild.id)
+            if channel is not None:
+                try:
+                    await channel.send(
+                        f"YouTube menolak pemutaran **{payload.track.title}** di IP server ini, "
+                        f"jadi aku putar versi SoundCloud-nya ya: **{fallback_track.title}** — "
+                        f"{fallback_track.author} (`{format_duration(fallback_track.length)}`)"
+                    )
+                except discord.HTTPException:
+                    pass
+            return
+
         if channel is not None:
             try:
                 await channel.send(
                     f"Maaf ya, gagal memutar **{payload.track.title}** dari sumber audio.\n"
-                    f"Alasan: `{str(err_msg)[:220]}`\n"
-                    "Coba lagu lain atau pakai link SoundCloud kalau YouTube lagi membatasi IP server."
+                    f"Alasan: `{short_err}`\n"
+                    "Coba pakai link **SoundCloud**, judul lagu lain, atau aktifkan **YouTube OAuth** "
+                    "di `lavalink/application.yml` jika IP server dibatasi YouTube."
                 )
             except discord.HTTPException:
                 pass
+
+        if not player.playing and player.queue.is_empty:
+            self._schedule_idle_leave(guild, ERROR_IDLE_DISCONNECT_SECONDS)
 
     @commands.Cog.listener()
     async def on_wavelink_track_stuck(self, payload: wavelink.TrackStuckEventPayload) -> None:
@@ -137,10 +421,13 @@ class MusicCog(commands.Cog):
         if channel is not None:
             try:
                 await channel.send(
-                    f"Audio untuk **{payload.track.title}** sempat macet di server, aku coba lanjut ke antrean berikutnya ya."
+                    f"Audio untuk **{payload.track.title}** sempat macet di server, "
+                    "aku coba lanjut ke antrean berikutnya ya."
                 )
             except discord.HTTPException:
                 pass
+        if player.queue.is_empty:
+            self._schedule_idle_leave(player.guild, ERROR_IDLE_DISCONNECT_SECONDS)
 
     async def _ensure_player(
         self,
@@ -153,6 +440,12 @@ class MusicCog(commands.Cog):
                 await vc.move_to(voice_channel)
             vc.autoplay = wavelink.AutoPlayMode.partial
             return vc
+
+        if vc is not None:
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
 
         player: wavelink.Player = await voice_channel.connect(cls=wavelink.Player)
         player.autoplay = wavelink.AutoPlayMode.partial
@@ -169,6 +462,9 @@ class MusicCog(commands.Cog):
         except Exception as exc:
             logger.exception("Gagal terhubung ke Voice Channel")
             return f"Maaf, aku gagal masuk ke Voice Channel `{voice_channel.name}`: `{exc}`"
+
+        self._cancel_timer(self._alone_tasks, guild.id)
+        self._cancel_timer(self._idle_tasks, guild.id)
 
         duration = format_duration(playable.length)
         if not player.playing:
@@ -219,6 +515,8 @@ class MusicCog(commands.Cog):
 
             if isinstance(tracks, wavelink.Playlist):
                 player = await self._ensure_player(guild, voice_channel)
+                self._cancel_timer(self._alone_tasks, guild.id)
+                self._cancel_timer(self._idle_tasks, guild.id)
                 added = await player.queue.put_wait(tracks)
                 if not player.playing and not player.queue.is_empty:
                     await player.play(player.queue.get())
@@ -237,6 +535,11 @@ class MusicCog(commands.Cog):
         if not search_queries:
             return "Kasih tahu aku judul lagu atau link-nya dulu ya!", None
 
+        # Add SoundCloud as final search option if official YouTube/Spotify searches return empty
+        base = " ".join(p for p in (intent.artist, intent.track) if p) or intent.fallback_query
+        if base and not any(sq.startswith("scsearch:") for sq in search_queries):
+            search_queries.append(f"scsearch:{base}")
+
         found_playables: list[wavelink.Playable] = []
         for sq in search_queries:
             try:
@@ -251,7 +554,7 @@ class MusicCog(commands.Cog):
                 logger.debug("Pencarian `%s` gagal: %s", sq, exc)
 
         if not found_playables:
-            return f"Maaf, aku belum ketemu lagu untuk `{query}` di YouTube Music, Spotify, maupun YouTube.", None
+            return f"Maaf, aku belum ketemu lagu untuk `{query}` di YouTube Music, YouTube, maupun SoundCloud.", None
 
         candidates = [
             MusicCandidate(
@@ -290,6 +593,12 @@ class MusicCog(commands.Cog):
 
     async def control_playback(self, guild: discord.Guild, action: str) -> str:
         vc = guild.voice_client
+        if action == "stop":
+            if vc is None:
+                return "Aku sedang tidak berada di Voice Channel nih."
+            await self._safe_disconnect(guild)
+            return "Musik sudah aku hentikan, antrean dibersihkan, dan aku izin keluar dari Voice Channel ya."
+
         if not isinstance(vc, wavelink.Player):
             return "Aku sedang tidak berada di Voice Channel nih."
 
@@ -303,10 +612,6 @@ class MusicCog(commands.Cog):
             current = vc.current
             await vc.skip(force=True)
             return f"Oke, aku skip lagu **{current.title}**." if current else "Lagu dilewati."
-        if action == "stop":
-            vc.queue.clear()
-            await vc.disconnect()
-            return "Musik sudah aku hentikan, antrean dibersihkan, dan aku izin keluar dari Voice Channel ya."
         if action == "now_playing":
             if not vc.current:
                 return "Sekarang belum ada lagu yang diputar."

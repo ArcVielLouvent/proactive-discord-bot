@@ -10,10 +10,29 @@ plugins:
     allowDirectPlaylistIds: true
     clients:
       - ANDROID_VR
+      - IOS
+      - ANDROID
       - MUSIC
       - TVHTML5_SIMPLY
       - WEBEMBEDDED
       - WEB
+      # Aktifkan TV hanya jika sudah mengaktifkan OAuth TV di bawah
+      # - TV
+    # === OPSIONAL: YouTube OAuth (format baru youtube-plugin 2.0.0-rc.1) ===
+    # Diperlukan bila IP datacenter GCP tetap diblokir ("Sign in to confirm you're not a bot" / "requires login").
+    # Gunakan akun Google cadangan (bukan akun utama) karena ada risiko pembatasan akun oleh YouTube.
+    # Langkah:
+    # 1. Hapus tanda # pada `oauth:` dan `initialize: "VR"` (atau `"TV"` + uncomment `- TV` di clients).
+    # 2. Restart lavalink & buka URL + kode yang muncul di `docker compose logs -f lavalink`.
+    # 3. Salin refresh token dari log ke list `vr:` (atau `tv:`), comment lagi `initialize:`, lalu recreate lavalink.
+    # oauth:
+    #   initialize: "VR"
+    #   maxConsecutiveRefreshFailCount: 3
+    #   randomRotation: false
+    #   vr:
+    #     - "PASTE_VR_REFRESH_TOKEN_DI_SINI"
+    #   tv:
+    #     - "PASTE_TV_REFRESH_TOKEN_DI_SINI"
 
   lavasrc:
     providers:
@@ -38,7 +57,7 @@ plugins:
 
 lavalink:
   plugins:
-    - dependency: "dev.lavalink.youtube:youtube-plugin:1.18.2"
+    - dependency: "dev.lavalink.youtube:youtube-plugin:2.0.0-rc.1"
       snapshot: false
     - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:4.8.3"
       snapshot: false
@@ -78,3 +97,4 @@ logging:
   level:
     root: INFO
     lavalink: INFO
+    dev.lavalink.youtube.oauth.YoutubeOauth2Handler: INFO
