@@ -122,6 +122,15 @@ def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 async def test_llm_client_fast_failover_on_503_and_timeout() -> None:
+    # Verify both timeout_seconds and legacy request_timeout_seconds kwargs work
+    client_alias = LLMAgentClient(
+        api_key="test-key",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        model="gemini-helium",
+        request_timeout_seconds=18.0,
+    )
+    assert client_alias.timeout_seconds == 18.0
+
     client = LLMAgentClient(
         api_key="test-key",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -132,7 +141,6 @@ async def test_llm_client_fast_failover_on_503_and_timeout() -> None:
         retry_base_delay=0.0,
     )
 
-    # 1. Immediate failover on 503 without retrying primary twice
     called_503: list[str] = []
 
     async def _fake_503(**kwargs):
@@ -150,7 +158,6 @@ async def test_llm_client_fast_failover_on_503_and_timeout() -> None:
     assert msg.content == "Halo dari fallback 503!"
     assert called_503 == ["gemini-helium", "gemini-3.5-flash-lite"]
 
-    # 2. Immediate failover on timeout without hanging for minutes
     called_timeout: list[tuple[str, float]] = []
 
     async def _fake_timeout(**kwargs):

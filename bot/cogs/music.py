@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import TYPE_CHECKING
+import os
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -28,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 ALONE_DISCONNECT_SECONDS = 15.0
 IDLE_DISCONNECT_SECONDS = 180.0
+STATE_SNAPSHOT_INTERVAL_SECONDS = 8.0
+MAX_RESUME_AGE_SECONDS = 600.0  # Auto-resume saved playback if restart completed within 10 minutes
+DEFAULT_MUSIC_STATE_PATH = Path("data/music_state.json")
 
 
 def count_human_members(channel: discord.VoiceChannel | discord.StageChannel | None) -> int:
@@ -37,8 +44,63 @@ def count_human_members(channel: discord.VoiceChannel | discord.StageChannel | N
     return sum(1 for member in channel.members if not member.bot)
 
 
+def serialize_track(track: Any) -> dict[str, Any]:
+    """Serialize a wavelink.Playable (or track-like object) safely to JSON."""
+    raw_data = getattr(track, "raw_data", None)
+    safe_raw: dict[str, Any] | None = None
+    if isinstance(raw_data, dict):
+        try:
+            json.dumps(raw_data)
+            safe_raw = raw_data
+        except (TypeError, ValueError):
+            safe_raw = None
+
+    return {
+        "title": str(getattr(track, "title", "") or ""),
+        "author": str(getattr(track, "author", "") or ""),
+        "uri": str(getattr(track, "uri", "") or ""),
+        "length_ms": int(getattr(track, "length", 0) or 0),
+        "is_stream": bool(getattr(track, "is_stream", False)),
+        "raw_data": safe_raw,
+    }
+
+
+async def deserialize_track(entry: dict[str, Any]) -> wavelink.Playable | None:
+    """Reconstruct a wavelink.Playable from saved raw_data (instant) or fallback URI/title search."""
+    raw_data = entry.get("raw_data")
+    if isinstance(raw_data, dict) and raw_data.get("encoded"):
+        try:
+            return wavelink.Playable(data=raw_data)
+        except Exception as exc:
+            logger.debug("Gagal rekonstruksi track dari raw_data, fallback ke search: %s", exc)
+
+    uri = str(entry.get("uri") or "").strip()
+    if uri:
+        try:
+            res = await wavelink.Playable.search(uri, source=None)
+            if isinstance(res, wavelink.Playlist) and res.tracks:
+                return res.tracks[0]
+            if res:
+                return res[0]
+        except Exception as exc:
+            logger.debug("Gagal memuat ulang URI '%s': %s", uri, exc)
+
+    title = str(entry.get("title") or "").strip()
+    author = str(entry.get("author") or "").strip()
+    if title:
+        try:
+            res = await wavelink.Playable.search(f"ytsearch:{title} {author}".strip(), source=None)
+            if isinstance(res, wavelink.Playlist) and res.tracks:
+                return res.tracks[0]
+            if res:
+                return res[0]
+        except Exception as exc:
+            logger.debug("Gagal memuat ulang judul '%s': %s", title, exc)
+    return None
+
+
 class MusicCog(commands.Cog):
-    """Multi-platform Lavalink + LavaSrc music engine with anti-mismatch NLP resolver and auto-leave."""
+    """Multi-platform Lavalink + LavaSrc music engine with anti-mismatch NLP resolver, auto-leave, and restart auto-resume."""
 
     def __init__(
         self,
@@ -46,24 +108,277 @@ class MusicCog(commands.Cog):
         *,
         alone_timeout_seconds: float = ALONE_DISCONNECT_SECONDS,
         idle_timeout_seconds: float = IDLE_DISCONNECT_SECONDS,
+        state_path: Path | str = DEFAULT_MUSIC_STATE_PATH,
+        snapshot_interval_seconds: float = STATE_SNAPSHOT_INTERVAL_SECONDS,
     ) -> None:
         self.bot = bot
         self._node_connected = False
         self._connect_task: asyncio.Task[None] | None = None
+        self._snapshot_task: asyncio.Task[None] | None = None
+        self._restore_task: asyncio.Task[None] | None = None
+        self._restore_started = False
+        self._shutting_down = False
         self._text_channels: dict[int, discord.abc.Messageable] = {}
         self._leave_tasks: dict[int, asyncio.Task[None]] = {}
         self._leave_reasons: dict[int, str] = {}
         self.alone_timeout_seconds = alone_timeout_seconds
         self.idle_timeout_seconds = idle_timeout_seconds
+        self.state_path = Path(state_path)
+        self.snapshot_interval_seconds = max(1.0, snapshot_interval_seconds)
 
     async def cog_unload(self) -> None:
-        if self._connect_task is not None and not self._connect_task.done():
-            self._connect_task.cancel()
+        self.prepare_shutdown()
+        for task in (self._connect_task, self._snapshot_task, self._restore_task):
+            if task is not None and not task.done():
+                task.cancel()
         for task in list(self._leave_tasks.values()):
             if not task.done():
                 task.cancel()
         self._leave_tasks.clear()
         self._leave_reasons.clear()
+
+    # --- Persistent Playback State (Auto-Resume Across Bot Updates/Restarts) ---
+    def _load_state_file(self) -> dict[str, dict[str, Any]]:
+        if not self.state_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            logger.warning("Gagal membaca %s: %s", self.state_path, exc)
+            return {}
+
+    def _write_state_file(self, data: dict[str, dict[str, Any]]) -> None:
+        try:
+            if not data:
+                if self.state_path.exists():
+                    self.state_path.unlink()
+                return
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.state_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, self.state_path)
+        except OSError as exc:
+            logger.warning("Gagal menulis %s: %s", self.state_path, exc)
+
+    def _build_guild_snapshot(self, guild: discord.Guild) -> dict[str, Any] | None:
+        vc = getattr(guild, "voice_client", None)
+        if vc is None:
+            return None
+        vc_channel = getattr(vc, "channel", None)
+        current = getattr(vc, "current", None)
+        queue_obj = getattr(vc, "queue", None)
+        queued_tracks = list(queue_obj)[:50] if queue_obj is not None else []
+
+        if vc_channel is None or (current is None and not queued_tracks):
+            return None
+        if count_human_members(vc_channel) == 0:
+            return None
+
+        text_ch = self._text_channels.get(guild.id)
+        position_ms = max(0, int(getattr(vc, "position", 0) or 0))
+        return {
+            "guild_id": guild.id,
+            "voice_channel_id": vc_channel.id,
+            "text_channel_id": getattr(text_ch, "id", None),
+            "current": serialize_track(current) if current is not None else None,
+            "position_ms": position_ms,
+            "paused": bool(getattr(vc, "paused", False)),
+            "queue": [serialize_track(t) for t in queued_tracks],
+            "saved_at": time.time(),
+        }
+
+    def save_guild_state(self, guild: discord.Guild) -> None:
+        if self._shutting_down:
+            return
+        snap = self._build_guild_snapshot(guild)
+        state = self._load_state_file()
+        key = str(guild.id)
+        if snap is None:
+            if key in state:
+                del state[key]
+                self._write_state_file(state)
+            return
+        state[key] = snap
+        self._write_state_file(state)
+
+    def clear_guild_state(self, guild_id: int) -> None:
+        if self._shutting_down:
+            return
+        state = self._load_state_file()
+        key = str(guild_id)
+        if key in state:
+            del state[key]
+            self._write_state_file(state)
+
+    def snapshot_all_players(self) -> int:
+        """Persist every active guild's exact playback position & queue immediately."""
+        snapshots: dict[str, dict[str, Any]] = {}
+        for guild in getattr(self.bot, "guilds", []) or []:
+            snap = self._build_guild_snapshot(guild)
+            if snap is not None:
+                snapshots[str(guild.id)] = snap
+        self._write_state_file(snapshots)
+        return len(snapshots)
+
+    def prepare_shutdown(self) -> None:
+        """Snapshot all active music sessions and freeze cleanup before Discord gateway disconnects."""
+        if self._shutting_down:
+            return
+        count = self.snapshot_all_players()
+        self._shutting_down = True
+        if count > 0:
+            logger.info("Menyimpan %d sesi musik aktif ke %s untuk auto-resume setelah restart.", count, self.state_path)
+
+    def _start_snapshot_loop(self) -> None:
+        if self._snapshot_task is not None and not self._snapshot_task.done():
+            return
+        self._snapshot_task = asyncio.create_task(self._snapshot_worker())
+
+    async def _snapshot_worker(self) -> None:
+        try:
+            while not self._shutting_down:
+                await asyncio.sleep(self.snapshot_interval_seconds)
+                if self._shutting_down:
+                    break
+                any_active = any(
+                    self._build_guild_snapshot(g) is not None
+                    for g in (getattr(self.bot, "guilds", []) or [])
+                )
+                if any_active:
+                    self.snapshot_all_players()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.debug("Snapshot loop musik berhenti: %s", exc)
+
+    async def _play_with_position(
+        self,
+        player: Any,
+        track: wavelink.Playable,
+        *,
+        start_ms: int = 0,
+        paused: bool = False,
+    ) -> None:
+        is_stream = bool(getattr(track, "is_stream", False)) or (int(getattr(track, "length", 0) or 0) <= 0)
+        seek_ms = 0 if is_stream else max(0, start_ms)
+        try:
+            await player.play(track, start=seek_ms, paused=paused)
+        except TypeError:
+            await player.play(track)
+            if seek_ms > 0 and hasattr(player, "seek"):
+                await player.seek(seek_ms)
+            if paused and hasattr(player, "pause"):
+                await player.pause(True)
+
+    async def restore_saved_sessions(self, *, max_age_seconds: float = MAX_RESUME_AGE_SECONDS) -> int:
+        """Reconnect to voice channels and resume music from the exact last timestamp after a bot update/restart."""
+        saved = self._load_state_file()
+        if not saved:
+            return 0
+
+        if hasattr(self.bot, "wait_until_ready"):
+            await self.bot.wait_until_ready()
+
+        now = time.time()
+        restored_count = 0
+
+        for guild_key, entry in list(saved.items()):
+            saved_at = float(entry.get("saved_at") or 0.0)
+            if now - saved_at > max_age_seconds:
+                logger.info("Melewati sesi musik lama untuk guild %s (> %.0fs)", guild_key, max_age_seconds)
+                continue
+
+            guild_id = int(entry.get("guild_id") or guild_key)
+            vc_id = int(entry.get("voice_channel_id") or 0)
+            text_id = entry.get("text_channel_id")
+
+            guild = self.bot.get_guild(guild_id)
+            if guild is None or not vc_id:
+                continue
+
+            vc_channel = guild.get_channel(vc_id)
+            if not isinstance(vc_channel, (discord.VoiceChannel, discord.StageChannel)):
+                # Support SimpleNamespace / mock voice channels in unit tests
+                if vc_channel is None or not hasattr(vc_channel, "connect"):
+                    continue
+
+            if count_human_members(vc_channel) == 0:
+                logger.info("Voice channel %s sudah kosong setelah restart; tidak auto-resume.", getattr(vc_channel, "name", vc_id))
+                continue
+
+            text_channel = guild.get_channel(int(text_id)) if text_id else None
+            if text_channel is not None:
+                self._text_channels[guild.id] = text_channel
+
+            current_entry = entry.get("current")
+            queue_entries = list(entry.get("queue") or [])
+            position_ms = max(0, int(entry.get("position_ms") or 0))
+            paused = bool(entry.get("paused", False))
+
+            track_to_play: wavelink.Playable | None = None
+            start_ms = position_ms
+
+            if isinstance(current_entry, dict):
+                cur_len = int(current_entry.get("length_ms") or 0)
+                is_stream = bool(current_entry.get("is_stream", False))
+                # If the song was within 2 seconds of ending, jump straight to the next queued track
+                if cur_len > 0 and not is_stream and position_ms >= max(0, cur_len - 2000):
+                    start_ms = 0
+                else:
+                    track_to_play = await deserialize_track(current_entry)
+
+            if track_to_play is None and queue_entries:
+                while queue_entries and track_to_play is None:
+                    nxt = queue_entries.pop(0)
+                    if isinstance(nxt, dict):
+                        track_to_play = await deserialize_track(nxt)
+                start_ms = 0
+                paused = False
+
+            if track_to_play is None:
+                continue
+
+            try:
+                player = await self._ensure_player(guild, vc_channel)
+                await self._play_with_position(player, track_to_play, start_ms=start_ms, paused=paused)
+
+                requeued = 0
+                for q_entry in queue_entries[:50]:
+                    if not isinstance(q_entry, dict):
+                        continue
+                    q_track = await deserialize_track(q_entry)
+                    if q_track is not None:
+                        await player.queue.put_wait(q_track)
+                        requeued += 1
+
+                restored_count += 1
+                pos_str = format_duration(start_ms) if start_ms > 0 else "awal"
+                queue_note = f" (+{requeued} lagu di antrean)" if requeued > 0 else ""
+                pause_note = " *(dalam kondisi jeda)*" if paused else ""
+                logger.info(
+                    "Auto-resume musik berhasil di guild %s: '%s' dari %s%s",
+                    guild.id,
+                    getattr(track_to_play, "title", "?"),
+                    pos_str,
+                    queue_note,
+                )
+                if text_channel is not None and hasattr(text_channel, "send"):
+                    try:
+                        await text_channel.send(
+                            f"Aku sudah balik lagi setelah update! Melanjutkan **{track_to_play.title}** "
+                            f"dari `{pos_str}`{queue_note}{pause_note}."
+                        )
+                    except discord.HTTPException:
+                        pass
+            except Exception as exc:
+                logger.warning("Gagal auto-resume musik untuk guild %s: %s", guild_id, exc)
+
+        # Clear consumed state file (periodic snapshot will immediately re-persist active players)
+        self._write_state_file({})
+        if restored_count > 0:
+            self.snapshot_all_players()
+        return restored_count
 
     def _cancel_leave_task(self, guild_id: int) -> None:
         task = self._leave_tasks.pop(guild_id, None)
@@ -72,9 +387,10 @@ class MusicCog(commands.Cog):
             task.cancel()
 
     def _schedule_auto_leave(self, guild: discord.Guild, *, delay: float, reason: str) -> None:
+        if self._shutting_down:
+            return
         existing_reason = self._leave_reasons.get(guild.id)
         existing_task = self._leave_tasks.get(guild.id)
-        # Keep a shorter "alone" timer instead of overwriting it with a longer "idle" timer
         if (
             existing_task is not None
             and not existing_task.done()
@@ -94,6 +410,8 @@ class MusicCog(commands.Cog):
     async def _auto_leave_worker(self, guild: discord.Guild, *, delay: float, reason: str) -> None:
         try:
             await asyncio.sleep(delay)
+            if self._shutting_down:
+                return
             vc = guild.voice_client
             if vc is None:
                 return
@@ -130,6 +448,7 @@ class MusicCog(commands.Cog):
 
     async def _disconnect_and_cleanup(self, guild: discord.Guild, *, notice: str | None = None) -> bool:
         self._cancel_leave_task(guild.id)
+        self.clear_guild_state(guild.id)
         vc = guild.voice_client
         if vc is None:
             return False
@@ -170,6 +489,7 @@ class MusicCog(commands.Cog):
 
     def start_lavalink_background(self) -> None:
         """Kick off Lavalink connection asynchronously so Discord startup never blocks."""
+        self._start_snapshot_loop()
         if self.is_lavalink_connected():
             return
         if self._connect_task is not None and not self._connect_task.done():
@@ -229,10 +549,13 @@ class MusicCog(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
+        if self._shutting_down:
+            return
         guild = member.guild
         if self.bot.user is not None and member.id == self.bot.user.id:
             if after.channel is None:
                 self._cancel_leave_task(guild.id)
+                self.clear_guild_state(guild.id)
             elif count_human_members(after.channel) == 0:
                 self._schedule_auto_leave(guild, delay=self.alone_timeout_seconds, reason="alone")
             else:
@@ -254,7 +577,12 @@ class MusicCog(commands.Cog):
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
         self._node_connected = True
         logger.info("Lavalink node siap: %s (resumed=%s)", payload.node.identifier, payload.resumed)
-        # If the bot was left in an empty VC before reconnect, schedule cleanup
+        self._start_snapshot_loop()
+
+        if not self._restore_started:
+            self._restore_started = True
+            self._restore_task = asyncio.create_task(self.restore_saved_sessions())
+
         for guild in self.bot.guilds:
             vc = guild.voice_client
             if vc is not None and count_human_members(getattr(vc, "channel", None)) == 0:
@@ -269,16 +597,23 @@ class MusicCog(commands.Cog):
             self._cancel_leave_task(player.guild.id)
         if count_human_members(getattr(player, "channel", None)) == 0:
             self._schedule_auto_leave(player.guild, delay=self.alone_timeout_seconds, reason="alone")
+        else:
+            self.save_guild_state(player.guild)
 
     @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload) -> None:
+        if self._shutting_down:
+            return
         player = payload.player
         if player is None or player.guild is None:
             return
         if count_human_members(getattr(player, "channel", None)) == 0:
             self._schedule_auto_leave(player.guild, delay=self.alone_timeout_seconds, reason="alone")
         elif player.queue.is_empty and not player.playing:
+            self.clear_guild_state(player.guild.id)
             self._schedule_auto_leave(player.guild, delay=self.idle_timeout_seconds, reason="idle")
+        else:
+            self.save_guild_state(player.guild)
 
     @commands.Cog.listener()
     async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload) -> None:
@@ -316,6 +651,7 @@ class MusicCog(commands.Cog):
         if count_human_members(getattr(player, "channel", None)) == 0:
             self._schedule_auto_leave(player.guild, delay=self.alone_timeout_seconds, reason="alone")
         elif player.queue.is_empty and not player.playing:
+            self.clear_guild_state(player.guild.id)
             self._schedule_auto_leave(player.guild, delay=self.idle_timeout_seconds, reason="idle")
 
     @commands.Cog.listener()
@@ -336,6 +672,7 @@ class MusicCog(commands.Cog):
         if count_human_members(getattr(player, "channel", None)) == 0:
             self._schedule_auto_leave(player.guild, delay=self.alone_timeout_seconds, reason="alone")
         elif player.queue.is_empty and not player.playing:
+            self.clear_guild_state(player.guild.id)
             self._schedule_auto_leave(player.guild, delay=self.idle_timeout_seconds, reason="idle")
 
     async def _ensure_player(
@@ -370,9 +707,11 @@ class MusicCog(commands.Cog):
         duration = format_duration(playable.length)
         if not player.playing:
             await player.play(playable)
+            self.save_guild_state(guild)
             return f"Oke, aku putarkan sekarang: **{playable.title}** — {playable.author} (`{duration}`)"
 
         await player.queue.put_wait(playable)
+        self.save_guild_state(guild)
         return (
             f"Sudah aku masukkan ke antrean (#{len(player.queue)}): "
             f"**{playable.title}** — {playable.author} (`{duration}`)"
@@ -420,6 +759,7 @@ class MusicCog(commands.Cog):
                 added = await player.queue.put_wait(tracks)
                 if not player.playing and not player.queue.is_empty:
                     await player.play(player.queue.get())
+                self.save_guild_state(guild)
                 return f"Playlist **{tracks.name}** ({added} lagu) sudah aku masukkan ke antrean!", None
 
             return await self._enqueue_playable(guild, voice_channel, tracks[0]), None
@@ -500,13 +840,16 @@ class MusicCog(commands.Cog):
 
         if action == "pause":
             await vc.pause(True)
+            self.save_guild_state(guild)
             return "Sip, lagunya sudah aku jeda ya."
         if action == "resume":
             await vc.pause(False)
+            self.save_guild_state(guild)
             return "Oke, aku lanjutkan lagi lagunya!"
         if action == "skip":
             current = vc.current
             await vc.skip(force=True)
+            self.save_guild_state(guild)
             return f"Oke, aku skip lagu **{current.title}**." if current else "Lagu dilewati."
         if action == "now_playing":
             if not vc.current:

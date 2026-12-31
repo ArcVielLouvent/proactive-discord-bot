@@ -109,6 +109,9 @@ class ProactiveBot(commands.Bot):
             music_cog.start_lavalink_background()  # type: ignore[attr-defined]
 
     async def close(self) -> None:
+        music_cog = self.get_cog("MusicCog")
+        if music_cog is not None and hasattr(music_cog, "prepare_shutdown"):
+            music_cog.prepare_shutdown()  # type: ignore[attr-defined]
         if self.wa_server is not None:
             await self.wa_server.stop()
         self.rag_memory.close()
