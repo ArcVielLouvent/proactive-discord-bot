@@ -6,7 +6,9 @@ from discord.ext import commands
 
 from bot.config import Settings
 from bot.services.llm import ChannelMemory, LLMAgentClient
+from bot.services.rag_memory import RAGMemoryStore
 from bot.services.skill_registry import SkillRegistry
+from bot.services.wa_server import WhatsAppBridgeServer
 from bot.services.web_search import WebSearchService
 
 logging.basicConfig(
@@ -14,7 +16,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
 )
 # Silence verbose font/PDF library INFO logs so container logs stay readable
-for _noisy in ("fontTools", "fontTools.subset", "weasyprint", "PIL"):
+for _noisy in ("fontTools", "fontTools.subset", "weasyprint", "PIL", "pypdf"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
@@ -43,8 +45,8 @@ class ProactiveBot(commands.Bot):
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
             model=settings.llm_model,
-            reasoning_effort=settings.llm_reasoning_effort,
             fallback_models=settings.llm_fallback_models,
+            reasoning_effort=settings.llm_reasoning_effort,
         )
         self.web_search = WebSearchService(
             tavily_api_key=settings.tavily_api_key,
@@ -57,7 +59,15 @@ class ProactiveBot(commands.Bot):
             cache_ttl_seconds=settings.skills_cache_ttl_seconds,
             github_token=settings.github_token,
         )
+        self.rag_memory = RAGMemoryStore(
+            db_path=settings.rag_db_path,
+            retention_days=settings.rag_retention_days,
+            tz_offset_hours=settings.tz_offset_hours,
+        )
         self.memory = ChannelMemory(max_messages=settings.memory_window_size)
+        self.wa_server: WhatsAppBridgeServer | None = (
+            WhatsAppBridgeServer(self) if settings.wa_enabled else None
+        )
 
     async def _clear_guild_command_duplicates(self, guild: discord.Guild) -> None:
         """Remove legacy guild-scoped command copies so Discord only shows global commands once."""
@@ -90,9 +100,18 @@ class ProactiveBot(commands.Bot):
         synced = await self.tree.sync()
         logger.info("Slash commands global tersinkronisasi: %d perintah", len(synced))
 
+        if self.wa_server is not None:
+            await self.wa_server.start()
+
         music_cog = self.get_cog("MusicCog")
         if music_cog is not None:
             music_cog.start_lavalink_background()  # type: ignore[attr-defined]
+
+    async def close(self) -> None:
+        if self.wa_server is not None:
+            await self.wa_server.stop()
+        self.rag_memory.close()
+        await super().close()
 
     async def on_ready(self) -> None:
         activity = discord.Activity(
@@ -102,13 +121,15 @@ class ProactiveBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
         if self.user:
             logger.info(
-                "%s aktif sebagai %s (ID: %s) di %d server (LLM: %s, fallback: %s)",
+                "%s aktif sebagai %s (ID: %s) di %d server (LLM: %s, fallback: %s, RAG: %s, WA Bridge: %s)",
                 self.settings.bot_name,
                 self.user,
                 self.user.id,
                 len(self.guilds),
                 self.settings.llm_model,
                 ", ".join(self.settings.llm_fallback_models) or "-",
+                self.settings.rag_db_path,
+                "ON" if self.wa_server else "OFF",
             )
         if not self._guild_cleanup_done:
             self._guild_cleanup_done = True

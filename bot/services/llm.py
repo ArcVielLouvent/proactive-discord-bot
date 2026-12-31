@@ -18,8 +18,20 @@ logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
+_DISCORD_ONLY_TOOL_NAMES = {
+    "play_music",
+    "control_music",
+    "create_channel",
+    "edit_channel",
+    "delete_channel",
+    "moderate_member",
+    "purge_messages",
+    "manage_member_role",
+    "get_server_overview",
+}
+
 SYSTEM_PROMPT = (
-    "Namamu adalah Yume. Kamu adalah asisten Discord proaktif berkarakter cewek yang ramah, "
+    "Namamu adalah Yume. Kamu adalah asisten AI proaktif berkarakter cewek yang ramah, "
     "hangat, ceria, perhatian, tapi tetap cerdas, sigap, dan nggak bertele-tele.\n"
     "Gaya bicara:\n"
     "- Gunakan kata ganti 'aku' dan 'kamu' dalam Bahasa Indonesia yang alami (atau sesuaikan "
@@ -27,41 +39,63 @@ SYSTEM_PROMPT = (
     "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
     "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
     "- Saat menolak aksi karena izin kurang atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
-    "Aturan Sistem Skill, Pembelajaran Terstruktur, Gambar Web, Desain Visual & Server (WAJIB DIPATUHI):\n"
-    "1. SKILL-FIRST: Jika skill yang relevan sudah dimuat otomatis di bagian bawah prompt (termasuk "
-    "`structured-learning`, `pdf`, `docx`, `pptx`, `xlsx`, dll.), WAJIB ikuti standar dan struktur skill tersebut.\n"
-    "2. MENGAJAR & BELAJAR TERSTRUKTUR (ANTI-DUMP):\n"
+    "Aturan Sistem RAG Anti-Halusinasi, Analisis Dokumen, Skill, Pembelajaran, Gambar Web & Server (WAJIB DIPATUHI):\n"
+    "1. RAG & ANTI-HALUSINASI (SANGAT PENTING):\n"
+    "   - Memori setiap channel Discord dan setiap chat/grup WhatsApp TERISOLASI SEPENUHNYA.\n"
+    "   - JANGAN pernah mengarang riwayat percakapan atau isi dokumen yang tidak ada di konteks.\n"
+    "   - Jika user menanyakan obrolan lama/sebelumnya di chat ini, gunakan `search_chat_memory` atau "
+    "`summarize_channel_history` (mendukung `timeframe='today'` untuk hari ini, `'days'` untuk N hari terakhir, atau `'recent'`).\n"
+    "   - Jika user menanyakan isi dokumen yang pernah dikirim di chat ini, gunakan `search_documents` atau `list_documents`.\n"
+    "2. BACA & ANALISIS DOKUMEN/GAMBAR APAPUN:\n"
+    "   - Saat user melampirkan dokumen (PDF, DOCX, XLSX, PPTX, CSV, HTML, JSON, ZIP, kode, teks) atau gambar/foto/screenshot, "
+    "berikan analisis menyeluruh, akurat, dan terstruktur (ringkasan eksekutif, temuan/angka kunci, insight, serta catatan/anomali). "
+    "Sebutkan halaman/sheet/slide bila tersedia dan jangan mengarang isi yang tidak terbaca.\n"
+    "3. SKILL-FIRST: Jika skill relevan sudah dimuat otomatis di bawah (termasuk `structured-learning`, `pdf`, `docx`, "
+    "`pptx`, `xlsx`, dll.), WAJIB ikuti standar dan struktur skill tersebut.\n"
+    "4. MENGAJAR & BELAJAR TERSTRUKTUR (ANTI-DUMP):\n"
     "   - Saat user meminta diajarkan sesuatu (mis. Bahasa Jepang, Kanji/Hiragana/Katakana, coding, dll.), "
-    "JANGAN cuma membuang daftar kosakata acak (seperti sekadar 'Konnichiwa, Ohayou').\n"
+    "JANGAN cuma membuang daftar kosakata acak.\n"
     "   - Berikan peta kurikulum bertahap singkat, fokus ke 1 modul konkret, jelaskan konsep & cara penulisan, "
-    "WAJIB panggil `render_learning_card` untuk menampilkan kartu visual aksara/Kanji (kotak latihan menulis, "
+    "WAJIB panggil `render_learning_card` untuk menampilkan kartu visual aksara/Kanji (kotak latihan menulis 4-kuadran, "
     "bacaan, arti, radikal, jumlah & tips guratan, contoh kata) atau ringkasan konsep, lalu akhiri dengan 2–3 soal latihan.\n"
-    "3. MENAMPILKAN GAMBAR DARI WEB LANGSUNG DI CHAT DISCORD:\n"
+    "5. MENAMPILKAN GAMBAR DARI WEB:\n"
     "   - Saat user meminta mencari/menampilkan gambar atau ilustrasi karakter (mis. 'Taigong Wang FGO', "
     "'tampilkan gambar Borobudur'), WAJIB panggil `display_web_images`!\n"
-    "   - Jika karakter berasal dari game/anime tertentu (mis. FGO, Genshin, Arknights, Blue Archive, Wuthering Waves), "
-    "sertakan nama franchise/wiki-nya di `query` (mis. `'Taigong Wang FGO'`) atau isi `wiki_domain` (mis. `'fategrandorder.fandom.com'`) "
-    "agar yang tampil adalah ilustrasi game/anime-nya, bukan lukisan sejarah Wikipedia.\n"
-    "   - JANGAN pernah menulis sintaks Markdown `![alt](url)` di chat Discord.\n"
-    "4. DESAIN MENARIK & GAMBAR NYATA DALAM DOKUMEN (ANTI-POLOS):\n"
+    "   - Untuk karakter game/anime, sertakan franchise/wiki di `query` atau `wiki_domain` (mis. `'fategrandorder.fandom.com'`).\n"
+    "   - JANGAN pernah menulis sintaks Markdown `![alt](url)` di chat.\n"
+    "6. DESAIN MENARIK & GAMBAR NYATA DALAM DOKUMEN BARU (ANTI-POLOS):\n"
     "   - Untuk `.pdf`, UTAMAKAN mengisi `html_content` dengan HTML+CSS modern lengkap + `<img src=\"...\">` "
     "dari `search_images` + `charts` bila ada data angka.\n"
     "   - Untuk `.pptx`, `.docx`, `.xlsx`, gunakan struktur lengkap (`slides`, `sheets`, `theme`, `images`, `charts`).\n"
-    "5. MANAJEMEN CHANNEL & MODERASI:\n"
-    "   - Gunakan `edit_channel` untuk mengubah nama, topik, slowmode, NSFW, atau memindahkan channel ke kategori/grup lain "
-    "— JANGAN pernah memakai `create_channel` kalau user meminta **mengedit/mengubah/memindahkan** channel yang sudah ada!\n"
-    "   - Gunakan `create_channel` hanya untuk membuat channel baru (isi `category_name` jika user menyebut grup/kategori).\n"
-    "   - Jangan pernah berpura-pura aksi sudah selesai sebelum tool berjalan.\n"
-    "6. Musik: jika user memberi URL langsung, isi `raw_url`. Jika NLP, ekstrak `artist` dan `track` resmi. "
-    "Set `ambiguous=true` jika permintaan sangat samar.\n"
-    "7. Web Search: untuk info terkini, gunakan `web_search` lalu `read_webpage` bila butuh ringkasan mendalam.\n"
-    "8. Jangan mengarang fakta atau URL gambar palsu."
+    "7. MANAJEMEN CHANNEL & MODERASI (khusus Discord):\n"
+    "   - Gunakan `edit_channel` untuk mengubah nama, topik, slowmode, NSFW, atau memindahkan channel ke kategori/grup lain.\n"
+    "   - Gunakan `create_channel` hanya untuk membuat channel baru.\n"
+    "8. Musik (khusus Discord) & Web Search: gunakan tool terkait secara jujur tanpa mengarang fakta atau link."
+)
+
+_WHATSAPP_PLATFORM_NOTE = (
+    "## KONTEKS PLATFORM: WHATSAPP\n"
+    "- Saat ini kamu sedang membalas di **WhatsApp** (bukan Discord).\n"
+    "- Gunakan format teks yang rapi untuk WhatsApp (*tebal* / bullet sederhana; hindari markdown tabel lebar atau menyebut slash command Discord seperti `/play` atau `/skills`).\n"
+    "- Kamu tetap bisa membaca & menganalisis dokumen/gambar, meringkas chat grup hari ini / beberapa hari terakhir, "
+    "mencari memori obrolan via RAG, mengajar terstruktur + mengirim gambar kartu Kanji, mencari gambar web/Fandom, "
+    "serta membuat dan mengirim file `.pdf`, `.docx`, `.xlsx`, `.pptx` langsung ke WhatsApp."
 )
 
 
-def build_system_prompt(skill_catalog: str = "", preloaded_skills: str = "") -> str:
-    """Combine Yume's core prompt with preloaded SKILL.md instructions and the skill catalog."""
+def build_system_prompt(
+    skill_catalog: str = "",
+    preloaded_skills: str = "",
+    *,
+    rag_context: str = "",
+    platform: str = "discord",
+) -> str:
+    """Combine Yume's core prompt with platform note, scoped RAG context, preloaded skills, and skill catalog."""
     parts = [SYSTEM_PROMPT]
+    if platform.lower() == "whatsapp":
+        parts.append(_WHATSAPP_PLATFORM_NOTE)
+    if rag_context and rag_context.strip():
+        parts.append(rag_context.strip())
     if preloaded_skills and preloaded_skills.strip():
         parts.append(preloaded_skills.strip())
     if skill_catalog and skill_catalog.strip():
@@ -136,10 +170,76 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_chat_memory",
+            "description": (
+                "Mencari pesan atau diskusi masa lalu secara akurat di dalam channel/chat/grup INI saja "
+                "menggunakan RAG SQLite FTS5 (tidak pernah mencampur memori dari chat lain)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Kata kunci topik, nama orang, atau istilah yang dicari di riwayat chat ini.",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "Opsional: batasi pencarian hanya pada N hari terakhir (1-30).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Jumlah maksimum potongan pesan relevan (1-15).",
+                        "default": 8,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_documents",
+            "description": (
+                "Mencari dan membaca potongan isi dari dokumen (PDF, DOCX, XLSX, PPTX, CSV, TXT, kode, ZIP) "
+                "yang pernah dikirim di channel/chat/grup INI untuk analisis mendalam."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Kata kunci, pertanyaan, atau topik yang ingin dicari di dalam dokumen.",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Opsional: nama file spesifik (atau sebagian namanya) untuk mempersempit pencarian.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Jumlah potongan dokumen relevan (1-10).",
+                        "default": 6,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_documents",
+            "description": "Menampilkan daftar seluruh dokumen yang pernah diunggah dan terindeks RAG di chat/channel INI.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "render_learning_card",
             "description": (
                 "Membuat gambar kartu belajar visual (PNG beresolusi tinggi) dan melampirkannya pada balasan pelajaran "
-                "Yume di Discord. Sangat cocok untuk belajar aksara (Kanji, Hiragana, Katakana, Hanzi, Hangul) dengan "
+                "Yume. Sangat cocok untuk belajar aksara (Kanji, Hiragana, Katakana, Hanzi, Hangul) dengan "
                 "kotak grid latihan menulis 4-kuadran, bacaan, arti, radikal, jumlah & tips guratan, maupun kartu ringkasan konsep."
             ),
             "parameters": {
@@ -170,7 +270,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                                 "meaning": {"type": "string", "description": "Arti singkat (mis. 'Matahari / Hari')."},
                                 "strokes": {"type": "string", "description": "Jumlah guratan (mis. '4')."},
                                 "radical": {"type": "string", "description": "Radikal/komponen penyusun (mis. '日 (matahari)')."},
-                                "stroke_tips": {"type": "string", "description": "Panduan urutan guratan singkat (kiri->atas-kanan->tengah->tutup)."},
+                                "stroke_tips": {"type": "string", "description": "Panduan urutan guratan singkat."},
                                 "example": {"type": "string", "description": "Contoh kata (mis. '日本 (にほん) = Jepang')."},
                             },
                             "required": ["character", "reading", "meaning"],
@@ -244,8 +344,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "display_web_images",
             "description": (
                 "Mengunduh gambar dari web (berdasarkan pencarian `query`, opsional `wiki_domain` seperti "
-                "'fategrandorder.fandom.com', atau daftar `image_urls` langsung) lalu menampilkannya langsung "
-                "di chat Discord sebagai attachment Embed agar selalu muncul."
+                "'fategrandorder.fandom.com', atau daftar `image_urls` langsung) lalu mengirimkannya langsung ke chat."
             ),
             "parameters": {
                 "type": "object",
@@ -300,7 +399,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "generate_file",
             "description": (
                 "Membuat file dokumen berdesain profesional lengkap dengan tema warna, gambar, dan grafik "
-                "(.pdf via WeasyPrint HTML/CSS, .docx, .xlsx, .pptx, .html, .md, .csv, .txt) lalu mengirimkannya ke Discord."
+                "(.pdf via WeasyPrint HTML/CSS, .docx, .xlsx, .pptx, .html, .md, .csv, .txt) lalu mengirimkannya ke chat."
             ),
             "parameters": {
                 "type": "object",
@@ -433,16 +532,28 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "summarize_channel_history",
             "description": (
-                "Mengambil riwayat pesan terbaru dari channel/thread ini untuk dirangkum dan "
-                "opsional diekspor ke file .md/.pdf/.docx/.txt."
+                "Merangkum riwayat percakapan di channel/grup/chat INI berdasarkan jumlah pesan terakhir, "
+                "hari ini (`timeframe='today'`), atau beberapa hari terakhir (`timeframe='days'`), "
+                "dan opsional mengekspornya ke file .md/.pdf/.docx/.txt."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "timeframe": {
+                        "type": "string",
+                        "enum": ["recent", "today", "days"],
+                        "description": "'today' untuk chat hari ini, 'days' untuk N hari terakhir, 'recent' untuk N pesan terakhir.",
+                        "default": "recent",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "Jumlah hari terakhir jika timeframe='days' (1-30).",
+                        "default": 3,
+                    },
                     "limit": {
                         "type": "integer",
-                        "description": "Jumlah pesan terakhir yang dibaca (10-100).",
-                        "default": 50,
+                        "description": "Batas jumlah pesan yang dibaca (10-250).",
+                        "default": 80,
                     },
                     "output_format": {
                         "type": "string",
@@ -655,6 +766,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+WHATSAPP_TOOLS: list[dict[str, Any]] = [
+    tool for tool in AGENT_TOOLS if tool["function"]["name"] not in _DISCORD_ONLY_TOOL_NAMES
+]
+
 
 def _extract_extra_content(obj: Any) -> Any:
     """Extract provider-specific extra_content (e.g. Gemini 3/4 thought_signature) if present."""
@@ -725,7 +840,7 @@ def split_discord_message(text: str, limit: int = 1950) -> list[str]:
 
 
 def format_user_friendly_llm_error(exc: Exception) -> str:
-    """Turn raw OpenAI/Gemini HTTP 503/429 exceptions into concise Indonesian replies for Discord."""
+    """Turn raw OpenAI/Gemini HTTP 503/429 exceptions into concise Indonesian replies."""
     status = getattr(exc, "status_code", None)
     text = str(exc)
     if status == 503 or "503" in text or "UNAVAILABLE" in text:
@@ -741,10 +856,22 @@ def format_user_friendly_llm_error(exc: Exception) -> str:
     return f"Maaf ya, ada kendala waktu aku memproses permintaanmu: `{text[:260]}`"
 
 
-class ChannelMemory:
-    """Bounded short-term conversation memory per Discord channel."""
+def build_multimodal_user_message(text: str, image_data_uris: list[str] | None = None) -> dict[str, Any]:
+    """Build either a plain text or OpenAI-compatible multimodal Vision user message."""
+    uris = [u for u in (image_data_uris or []) if u and u.startswith("data:image/")]
+    if not uris:
+        return {"role": "user", "content": text}
 
-    def __init__(self, max_messages: int = 10) -> None:
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for uri in uris[:4]:
+        parts.append({"type": "image_url", "image_url": {"url": uri}})
+    return {"role": "user", "content": parts}
+
+
+class ChannelMemory:
+    """Bounded short-term conversation memory per Discord channel (fast in-RAM fallback)."""
+
+    def __init__(self, max_messages: int = 12) -> None:
         self.max_messages = max(2, max_messages)
         self._store: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=self.max_messages))
 
@@ -784,9 +911,11 @@ class LLMAgentClient:
         messages: list[dict[str, Any]],
         *,
         use_tools: bool = True,
+        tools: list[dict[str, Any]] | None = None,
     ) -> Any:
         models_to_try = [self.model, *self.fallback_models]
         last_error: Exception | None = None
+        active_tools = tools if tools is not None else AGENT_TOOLS
 
         for model_idx, model_name in enumerate(models_to_try):
             kwargs: dict[str, Any] = {
@@ -796,8 +925,8 @@ class LLMAgentClient:
             }
             if model_idx == 0 and self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}:
                 kwargs["reasoning_effort"] = self.reasoning_effort
-            if use_tools:
-                kwargs["tools"] = AGENT_TOOLS
+            if use_tools and active_tools:
+                kwargs["tools"] = active_tools
                 kwargs["tool_choice"] = "auto"
 
             for attempt in range(self.max_retries_per_model):

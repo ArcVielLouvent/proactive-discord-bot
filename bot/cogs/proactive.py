@@ -12,6 +12,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from bot.services.rag_memory import make_discord_scope
+
 if TYPE_CHECKING:
     from bot.cogs.agent import AgentCog
     from bot.main import ProactiveBot
@@ -262,7 +264,6 @@ class ProactiveDiscussionTracker:
         if is_proactive:
             self._proactive_streak[channel_id] += 1
         else:
-            # Direct user mention/reply resets the proactive-only streak
             self._proactive_streak[channel_id] = 0
         self.record_message(
             channel_id,
@@ -300,12 +301,10 @@ class ProactiveDiscussionTracker:
 
         ts = time.monotonic() if now is None else now
 
-        # Respect short backoff after a [PASS] decision so we don't ping LLM on every single line
         last_pass = self._last_pass_at.get(channel_id, 0.0)
         if last_pass > 0 and (ts - last_pass) < self.pass_cooldown_seconds:
             return False, "pass_backoff"
 
-        # Recent human messages in the active window AFTER bot's last message (strict quiet-channel guard)
         last_bot = self._last_bot_at.get(channel_id, 0.0)
         cutoff = max(last_bot, ts - self.active_window_seconds)
         recent_human = [
@@ -320,7 +319,6 @@ class ProactiveDiscussionTracker:
         lower_alpha = re.sub(r"[^a-z0-9\s]", "", cleaned.lower()).strip()
         is_filler = (len(lower_alpha) < 3) or (lower_alpha in _FILLER_MESSAGES)
 
-        # Path 1: Natural follow-up right after Yume was already talking in this channel
         in_followup = last_bot > 0 and (ts - last_bot) <= self.followup_window_seconds
         if in_followup and self._proactive_streak[channel_id] < self.max_followup_turns:
             if (ts - last_bot) < self.followup_cooldown_seconds:
@@ -329,24 +327,19 @@ class ProactiveDiscussionTracker:
                 return True, "active_followup"
             return False, "filler"
 
-        # Path 2: Normal cooldown between unprompted chime-ins
         if last_bot > 0 and (ts - last_bot) < self.cooldown_seconds:
             return False, "cooldown"
 
-        # Reset streak once normal cooldown has elapsed
         if self._proactive_streak[channel_id] >= self.max_followup_turns:
             self._proactive_streak[channel_id] = 0
 
-        # Trigger A: Active burst of messages in the channel (server/channel is lively)
         if len(recent_human) >= self.min_messages and not is_filler:
             return True, "active_chat"
 
-        # Trigger B: Multiple humans actively talking to each other in the window
         unique_humans = {m.author_id for m in recent_human}
         if len(unique_humans) >= 2 and len(recent_human) >= 2 and not is_filler:
             return True, "multi_user_discussion"
 
-        # Trigger C: Open question or substantive discussion starter (even from 1 active speaker)
         if not is_filler and len(cleaned) >= 22:
             if self._guard.looks_like_question(raw) or len(cleaned.split()) >= 5:
                 return True, "discussion_opener"
@@ -355,7 +348,7 @@ class ProactiveDiscussionTracker:
 
 
 class ProactiveCog(commands.Cog):
-    """Proactive auto-moderation, natural discussion participation (no tag needed), and #help fallback."""
+    """Proactive auto-moderation, ambient RAG logging, natural discussion participation (Discord only), and #help."""
 
     proactive_group = app_commands.Group(
         name="proactive",
@@ -421,7 +414,6 @@ class ProactiveCog(commands.Cog):
     async def _debounced_chime_in(self, message: discord.Message, reason: str) -> None:
         channel_id = message.channel.id
         try:
-            # Brief debounce so consecutive messages from people typing fast are read together
             await asyncio.sleep(self.bot.settings.proactive_chat_debounce_seconds)
 
             async with self._chime_locks[channel_id]:
@@ -493,6 +485,27 @@ class ProactiveCog(commands.Cog):
                     pass
                 return
 
+        # Persist ambient guild message to this channel's isolated SQLite RAG memory
+        att_note = (
+            " " + " ".join(f"[Mengirim file: {a.filename}]" for a in message.attachments[:3])
+            if message.attachments
+            else ""
+        )
+        stored_body = f"{message.content.strip()}{att_note}".strip()
+        if stored_body:
+            scope_id = make_discord_scope(message.guild.id, message.channel.id)
+            await asyncio.to_thread(
+                self.bot.rag_memory.add_message,
+                platform="discord",
+                scope_id=scope_id,
+                channel_name=getattr(message.channel, "name", str(message.channel.id)),
+                author_name=message.author.display_name,
+                author_id=str(message.author.id),
+                content=stored_body,
+                is_bot=False,
+                external_id=str(message.id),
+            )
+
         # Record ambient channel message into rolling conversation context
         self.tracker.record_message(
             message.channel.id,
@@ -526,7 +539,6 @@ class ProactiveCog(commands.Cog):
                 self._debounced_chime_in(message, reason)
             )
 
-    # --- Slash Commands to Control Proactive Mode Live ---
     @proactive_group.command(name="status", description="Lihat status mode proaktif nimbrung Yume saat ini.")
     async def slash_status(self, interaction: discord.Interaction) -> None:
         ch_id = interaction.channel_id or 0
@@ -534,12 +546,12 @@ class ProactiveCog(commands.Cog):
         global_state = "ON" if self.tracker.enabled else "OFF"
         text = (
             f"**Status Mode Proaktif {self.bot.settings.bot_name}:**\n"
-            f"• Status Global: **`{global_state}`**\n"
+            f"• Status Global (Discord): **`{global_state}`**\n"
             f"• Channel ini: **{ch_state}**\n"
             f"• Cooldown nimbrung: `{self.tracker.cooldown_seconds} detik` "
             f"(follow-up: `{self.tracker.followup_cooldown_seconds} detik`)\n"
             f"• Min. pesan aktif: `{self.tracker.min_messages} pesan` (atau pertanyaan/opini terbuka)\n"
-            f"• Channel sepi: **Otomatis diam 100%**"
+            f"• Channel sepi / WhatsApp: **Otomatis diam 100%**"
         )
         await interaction.response.send_message(text)
 
@@ -554,7 +566,11 @@ class ProactiveCog(commands.Cog):
                 )
                 return
         self.tracker.enabled = enabled
-        state_txt = "dinyalakan! Aku bakal ikut nimbrung kalau obrolan lagi seru, dan tetap diam kalau sepi." if enabled else "dimatikan. Aku hanya akan menjawab saat kamu tag/reply atau pakai `/ask`."
+        state_txt = (
+            "dinyalakan! Aku bakal ikut nimbrung kalau obrolan lagi seru, dan tetap diam kalau sepi."
+            if enabled
+            else "dimatikan. Aku hanya akan menjawab saat kamu tag/reply atau pakai `/ask`."
+        )
         await interaction.response.send_message(f"Oke, mode proaktif nimbrung sudah **{state_txt}**")
 
     @proactive_group.command(name="channel", description="Atur apakah Yume boleh ikut nimbrung di channel ini.")

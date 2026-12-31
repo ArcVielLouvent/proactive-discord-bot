@@ -12,14 +12,18 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from bot.services.doc_reader import MAX_UPLOAD_BYTES, ParsedDocument, parse_document_bytes
 from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file_async
 from bot.services.llm import (
+    AGENT_TOOLS,
+    build_multimodal_user_message,
     build_system_prompt,
     format_user_friendly_llm_error,
     serialize_assistant_tool_message,
     split_discord_message,
 )
 from bot.services.media import fetch_image, render_learning_card_png
+from bot.services.rag_memory import make_discord_scope
 from bot.services.web_search import format_image_results, format_search_results
 from bot.ui.confirm_view import ConfirmActionView
 from bot.ui.music_view import TrackDisambiguationView
@@ -49,7 +53,7 @@ def _matches_name_call(content: str, bot_name: str) -> bool:
 
 
 class AgentCog(commands.Cog):
-    """Yume's LLM tool-calling orchestrator for Skills, Learning, Docs, Images, Proactive Chat, Search, Music & Server Mgmt."""
+    """Yume's LLM tool-calling orchestrator for RAG, Doc Analysis, Skills, Learning, Images, Music & Server Mgmt."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -107,6 +111,56 @@ class AgentCog(commands.Cog):
             view.message = last_msg
         return last_msg
 
+    async def _ingest_discord_attachments(
+        self,
+        *,
+        message: discord.Message,
+        scope_id: str,
+    ) -> tuple[list[ParsedDocument], list[str]]:
+        """Download, parse, and index up to 3 Discord attachments into this channel's isolated RAG store."""
+        parsed_docs: list[ParsedDocument] = []
+        errors: list[str] = []
+
+        for att in message.attachments[:3]:
+            if att.size > MAX_UPLOAD_BYTES:
+                errors.append(
+                    f"File `{att.filename}` terlalu besar ({att.size / (1024 * 1024):.1f} MB; batas 12 MB)."
+                )
+                continue
+            try:
+                raw_bytes = await att.read()
+                parsed = await asyncio.to_thread(
+                    parse_document_bytes,
+                    att.filename,
+                    raw_bytes,
+                    content_type=att.content_type or "",
+                )
+                if not parsed.is_image and parsed.chunks:
+                    await asyncio.to_thread(
+                        self.bot.rag_memory.index_document,
+                        platform="discord",
+                        scope_id=scope_id,
+                        filename=parsed.filename,
+                        file_type=parsed.file_type,
+                        uploaded_by=message.author.display_name,
+                        chunks=parsed.chunks,
+                        summary=parsed.summary,
+                        page_count=parsed.page_count,
+                        char_count=parsed.char_count,
+                    )
+                    logger.info(
+                        "Dokumen Discord terindeks di RAG (%s): %s (%d chunks)",
+                        scope_id,
+                        parsed.filename,
+                        len(parsed.chunks),
+                    )
+                parsed_docs.append(parsed)
+            except Exception as exc:
+                errors.append(f"Gagal membaca `{att.filename}`: {exc}")
+                logger.warning("Gagal parsing attachment Discord '%s': %s", att.filename, exc)
+
+        return parsed_docs, errors
+
     async def _display_web_images(
         self,
         *,
@@ -117,7 +171,7 @@ class AgentCog(commands.Cog):
     ) -> tuple[str, list[discord.File], list[discord.Embed]]:
         """Download verified JPEG/PNG images from Fandom/Wiki/Web and package them as Discord attachment Embeds."""
         clamped = max(1, min(4, max_results))
-        candidates: list[tuple[str, str, str]] = []  # (image_url, title, source_url)
+        candidates: list[tuple[str, str, str]] = []
 
         if image_urls:
             for item in image_urls[:8]:
@@ -180,28 +234,52 @@ class AgentCog(commands.Cog):
         self,
         *,
         channel: discord.abc.Messageable,
+        scope_id: str,
+        timeframe: str,
+        days: int,
         limit: int,
         output_format: str,
         filename: str,
         focus: str,
     ) -> tuple[str, discord.File | None]:
-        clamped = max(10, min(100, limit))
-        lines: list[str] = []
-        async for msg in channel.history(limit=clamped):
-            if msg.content.strip():
-                ts = msg.created_at.strftime("%Y-%m-%d %H:%M")
-                lines.append(f"[{ts}] {msg.author.display_name}: {msg.content.strip()[:400]}")
+        tf = (timeframe or "recent").strip().lower()
+        transcript = ""
+        msg_count = 0
+        period_label = ""
 
-        if not lines:
-            return "Belum ada riwayat pesan teks yang bisa aku rangkum di channel ini.", None
+        # Use SQLite RAG timeframe queries for 'today' or 'days', with fallback to live Discord history
+        if tf in {"today", "days"}:
+            stored = await asyncio.to_thread(
+                self.bot.rag_memory.get_messages_by_timeframe,
+                scope_id,
+                today_only=(tf == "today"),
+                days=max(1, min(30, days or 3)) if tf == "days" else 0,
+                limit=max(20, min(300, limit)),
+            )
+            if stored:
+                transcript = self.bot.rag_memory.format_messages_transcript(stored, max_chars=14000)
+                msg_count = len(stored)
+                period_label = "hari ini" if tf == "today" else f"{max(1, min(30, days or 3))} hari terakhir"
 
-        lines.reverse()
-        transcript = "\n".join(lines)[:12000]
+        if not transcript:
+            clamped = max(10, min(150, limit))
+            lines: list[str] = []
+            async for msg in channel.history(limit=clamped):
+                if msg.content.strip():
+                    ts = msg.created_at.strftime("%Y-%m-%d %H:%M")
+                    lines.append(f"[{ts}] {msg.author.display_name}: {msg.content.strip()[:400]}")
+            if not lines:
+                return "Belum ada riwayat pesan teks yang bisa aku rangkum di channel ini.", None
+            lines.reverse()
+            transcript = "\n".join(lines)[:14000]
+            msg_count = len(lines)
+            period_label = f"{msg_count} pesan terakhir"
+
         focus_instruction = f" Fokuskan ringkasan pada: {focus}." if focus else ""
         prompt = (
-            "Rangkum diskusi Discord berikut secara terstruktur dalam Markdown dengan bagian: "
-            "# Ringkasan Diskusi, ## Poin Utama, ## Keputusan / Kesimpulan, dan ## Action Items."
-            f"{focus_instruction}\n\nTranskrip:\n{transcript}"
+            f"Rangkum diskusi Discord berikut ({period_label}, {msg_count} pesan) secara terstruktur dalam Markdown dengan bagian: "
+            "# Ringkasan Diskusi, ## Poin Utama, ## Keputusan / Kesimpulan, dan ## Action Items. "
+            f"Jangan mengarang hal yang tidak ada di transkrip.{focus_instruction}\n\nTranskrip:\n{transcript}"
         )
         summary_msg = await self.bot.llm.complete(
             [
@@ -229,12 +307,12 @@ class AgentCog(commands.Cog):
             target_name,
             summary_text,
             title="Ringkasan Diskusi Channel",
-            subtitle=f"Rangkuman otomatis dari {len(lines)} pesan terakhir",
+            subtitle=f"Rangkuman otomatis ({period_label}, {msg_count} pesan)",
             theme="ocean",
         )
         dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
         return (
-            f"Ini ya! Ringkasan dari **{len(lines)} pesan terakhir** sudah aku siapkan (`{generated.filename}`):",
+            f"Ini ya! Ringkasan dari **{period_label}** ({msg_count} pesan) sudah aku siapkan (`{generated.filename}`):",
             dfile,
         )
 
@@ -307,8 +385,20 @@ class AgentCog(commands.Cog):
             return None
 
         channel_id = getattr(channel, "id", 0)
+        guild_id = trigger_message.guild.id if trigger_message.guild else None
+        scope_id = make_discord_scope(guild_id, channel_id)
         self.bot.memory.add(channel_id, "user", f"[{trigger_message.author.display_name}]: {trigger_message.content}")
         self.bot.memory.add(channel_id, "assistant", cleaned_reply)
+        await asyncio.to_thread(
+            self.bot.rag_memory.add_message,
+            platform="discord",
+            scope_id=scope_id,
+            channel_name=channel_name,
+            author_name=bot_name,
+            author_id=str(self.bot.user.id if self.bot.user else "bot"),
+            content=cleaned_reply,
+            is_bot=True,
+        )
         logger.info("Yume ikut nimbrung di #%s: %s", channel_name, cleaned_reply[:90])
         return cleaned_reply
 
@@ -321,9 +411,27 @@ class AgentCog(commands.Cog):
         user_text: str,
         reply_to: discord.Message | None = None,
         proactive_prefix: str = "",
+        parsed_docs: list[ParsedDocument] | None = None,
+        doc_errors: list[str] | None = None,
     ) -> None:
         channel_id = getattr(channel, "id", 0)
-        history = self.bot.memory.get(channel_id)
+        channel_name = getattr(channel, "name", "dm")
+        scope_id = make_discord_scope(guild.id if guild else None, channel_id)
+
+        # Pull recent strictly-scoped history from persistent RAG DB (falls back to in-RAM memory)
+        recent_rows = await asyncio.to_thread(
+            self.bot.rag_memory.get_recent_messages,
+            scope_id,
+            limit=self.bot.settings.memory_window_size,
+        )
+        recent_ids = {m.id for m in recent_rows}
+
+        rag_context = await asyncio.to_thread(
+            self.bot.rag_memory.build_rag_context,
+            scope_id,
+            user_text,
+            exclude_message_ids=recent_ids,
+        )
 
         active_skills: list[str] = self.bot.skills.detect_relevant_skills(user_text, max_skills=2)
         preloaded_prompt = self.bot.skills.build_preloaded_skills_prompt(active_skills) if active_skills else ""
@@ -333,11 +441,38 @@ class AgentCog(commands.Cog):
         system_prompt = build_system_prompt(
             skill_catalog=self.bot.skills.build_catalog_prompt(),
             preloaded_skills=preloaded_prompt,
+            rag_context=rag_context,
+            platform="discord",
         )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        messages.extend(history)
-        messages.append({"role": "user", "content": f"[{author.display_name}]: {user_text}"})
+        if recent_rows:
+            # Skip last row if it duplicates the exact incoming user message already persisted
+            hist_slice = recent_rows[:-1] if (reply_to and recent_rows and recent_rows[-1].external_id == str(reply_to.id)) else recent_rows
+            for row in hist_slice[-10:]:
+                role = "assistant" if row.is_bot else "user"
+                content = row.content if row.is_bot else f"[{row.author_name}]: {row.content}"
+                messages.append({"role": role, "content": content})
+        else:
+            messages.extend(self.bot.memory.get(channel_id))
+
+        # Assemble current user message + parsed attachments + Vision data URIs
+        turn_parts = [f"[{author.display_name}]: {user_text}"]
+        image_uris: list[str] = []
+        for pdoc in parsed_docs or []:
+            if pdoc.is_image and pdoc.image_data_uri:
+                image_uris.append(pdoc.image_data_uri)
+                turn_parts.append(f"[Lampiran Gambar: {pdoc.summary}]")
+            else:
+                warn_txt = f"\nCatatan: {' '.join(pdoc.warnings)}" if pdoc.warnings else ""
+                turn_parts.append(
+                    f"[Lampiran Dokumen Baru Terindeks: {pdoc.summary}{warn_txt}]\n\n"
+                    f"Isi dokumen:\n{pdoc.preview_text}"
+                )
+        for derr in doc_errors or []:
+            turn_parts.append(f"[Catatan lampiran gagal dibaca: {derr}]")
+
+        messages.append(build_multimodal_user_message("\n\n".join(turn_parts), image_uris))
 
         music_cog: MusicCog | None = self.bot.get_cog("MusicCog")  # type: ignore[assignment]
         mod_cog: ModerationCog | None = self.bot.get_cog("ModerationCog")  # type: ignore[assignment]
@@ -346,15 +481,29 @@ class AgentCog(commands.Cog):
         pending_files: list[discord.File] = []
         pending_embeds: list[discord.Embed] = []
 
+        async def _save_bot_reply(reply_str: str) -> None:
+            self.bot.memory.add(channel_id, "user", user_text)
+            self.bot.memory.add(channel_id, "assistant", reply_str[:1500])
+            await asyncio.to_thread(
+                self.bot.rag_memory.add_message,
+                platform="discord",
+                scope_id=scope_id,
+                channel_name=channel_name,
+                author_name=self.bot.settings.bot_name,
+                author_id=str(self.bot.user.id if self.bot.user else "bot"),
+                content=reply_str[:2500],
+                is_bot=True,
+            )
+            if proactive_cog is not None:
+                proactive_cog.notify_direct_bot_reply(channel_id, reply_str[:500])
+
         for _ in range(self.bot.settings.max_tool_iterations):
-            assistant_msg = await self.bot.llm.complete(messages, use_tools=True)
+            assistant_msg = await self.bot.llm.complete(messages, use_tools=True, tools=AGENT_TOOLS)
 
             if not assistant_msg.tool_calls:
                 final_text = (assistant_msg.content or "Maaf ya, aku belum nemu respons yang pas.").strip()
                 if proactive_prefix:
                     final_text = f"{proactive_prefix}\n\n{final_text}"
-                self.bot.memory.add(channel_id, "user", user_text)
-                self.bot.memory.add(channel_id, "assistant", final_text)
                 await self._send_reply(
                     channel=channel,
                     reply_to=reply_to,
@@ -362,8 +511,7 @@ class AgentCog(commands.Cog):
                     files=pending_files or None,
                     embeds=pending_embeds or None,
                 )
-                if proactive_cog is not None:
-                    proactive_cog.notify_direct_bot_reply(channel_id, final_text)
+                await _save_bot_reply(final_text)
                 return
 
             messages.append(serialize_assistant_tool_message(assistant_msg))
@@ -418,6 +566,48 @@ class AgentCog(commands.Cog):
                                 "content": f"Sync selesai ({self.bot.skills.count} skill aktif): {summary}",
                             }
                         )
+
+                elif fn_name == "search_chat_memory":
+                    hits = await asyncio.to_thread(
+                        self.bot.rag_memory.search_messages,
+                        scope_id,
+                        str(args.get("query", "")),
+                        days=int(args["days"]) if args.get("days") else None,
+                        limit=int(args.get("limit", 8)),
+                    )
+                    tool_out = (
+                        "Tidak ditemukan pesan yang cocok di riwayat channel ini."
+                        if not hits
+                        else self.bot.rag_memory.format_messages_transcript(hits, max_chars=6000)
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "search_documents":
+                    chunks = await asyncio.to_thread(
+                        self.bot.rag_memory.search_documents,
+                        scope_id,
+                        str(args.get("query", "")),
+                        filename=str(args.get("filename", "")),
+                        limit=int(args.get("limit", 6)),
+                    )
+                    tool_out = (
+                        "Tidak ditemukan potongan dokumen yang cocok di channel ini."
+                        if not chunks
+                        else "\n\n".join(f"[{ch.filename} | {ch.section_label}]\n{ch.content}" for ch in chunks)
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "list_documents":
+                    docs = await asyncio.to_thread(self.bot.rag_memory.list_documents, scope_id)
+                    tool_out = (
+                        "Belum ada dokumen yang pernah diunggah di channel ini."
+                        if not docs
+                        else "\n".join(
+                            f"- `{d.filename}` ({d.file_type.upper()}, {d.page_count} bagian, diunggah oleh {d.uploaded_by})"
+                            for d in docs
+                        )
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "render_learning_card":
                     try:
@@ -477,8 +667,6 @@ class AgentCog(commands.Cog):
                         image_urls=args.get("image_urls"),
                         max_results=int(args.get("max_results", 2)),
                     )
-                    self.bot.memory.add(channel_id, "user", user_text)
-                    self.bot.memory.add(channel_id, "assistant", reply_text)
                     await self._send_reply(
                         channel=channel,
                         reply_to=reply_to,
@@ -486,8 +674,7 @@ class AgentCog(commands.Cog):
                         files=files or None,
                         embeds=embeds or None,
                     )
-                    if proactive_cog is not None:
-                        proactive_cog.notify_direct_bot_reply(channel_id, reply_text)
+                    await _save_bot_reply(reply_text)
                     return
 
                 elif fn_name == "read_webpage":
@@ -544,26 +731,23 @@ class AgentCog(commands.Cog):
                         )
 
                     reply_text = f"Sudah jadi ya! Ini file `{generated.filename}` untukmu:{meta_line}{warn_line}"
-                    self.bot.memory.add(channel_id, "user", user_text)
-                    self.bot.memory.add(channel_id, "assistant", reply_text)
                     await self._send_reply(channel=channel, reply_to=reply_to, content=reply_text, file=dfile)
-                    if proactive_cog is not None:
-                        proactive_cog.notify_direct_bot_reply(channel_id, reply_text)
+                    await _save_bot_reply(reply_text)
                     return
 
                 elif fn_name == "summarize_channel_history":
                     text, dfile = await self._summarize_channel(
                         channel=channel,
-                        limit=int(args.get("limit", 50)),
+                        scope_id=scope_id,
+                        timeframe=str(args.get("timeframe", "recent")),
+                        days=int(args.get("days", 3)),
+                        limit=int(args.get("limit", 80)),
                         output_format=str(args.get("output_format", "chat")),
                         filename=str(args.get("filename", "")),
                         focus=str(args.get("focus", "")),
                     )
-                    self.bot.memory.add(channel_id, "user", user_text)
-                    self.bot.memory.add(channel_id, "assistant", text[:1500])
                     await self._send_reply(channel=channel, reply_to=reply_to, content=text, file=dfile)
-                    if proactive_cog is not None:
-                        proactive_cog.notify_direct_bot_reply(channel_id, text[:300])
+                    await _save_bot_reply(text)
                     return
 
                 elif fn_name == "play_music":
@@ -684,8 +868,6 @@ class AgentCog(commands.Cog):
 
         final_msg = await self.bot.llm.complete(messages, use_tools=False)
         final_text = (final_msg.content or "Selesai aku proses ya!").strip()
-        self.bot.memory.add(channel_id, "user", user_text)
-        self.bot.memory.add(channel_id, "assistant", final_text)
         await self._send_reply(
             channel=channel,
             reply_to=reply_to,
@@ -693,8 +875,7 @@ class AgentCog(commands.Cog):
             files=pending_files or None,
             embeds=pending_embeds or None,
         )
-        if proactive_cog is not None:
-            proactive_cog.notify_direct_bot_reply(channel_id, final_text)
+        await _save_bot_reply(final_text)
 
     async def answer_proactively(self, message: discord.Message) -> None:
         async with message.channel.typing():
@@ -722,33 +903,66 @@ class AgentCog(commands.Cog):
         ):
             return
 
-        if not self.is_direct_trigger(message):
+        is_dm = message.guild is None
+        if not is_dm and not self.is_direct_trigger(message):
             return
 
+        scope_id = make_discord_scope(message.guild.id if message.guild else None, message.channel.id)
         bot_name = self.bot.settings.bot_name
         user_text = _strip_bot_mention(message.content, self.bot.user.id, bot_name)
-        if not user_text:
+
+        # Persist DM message into RAG DB (guild messages are already persisted by ProactiveCog)
+        if is_dm and (message.content.strip() or message.attachments):
+            att_note = (
+                " " + " ".join(f"[Mengirim file: {a.filename}]" for a in message.attachments[:3])
+                if message.attachments
+                else ""
+            )
+            await asyncio.to_thread(
+                self.bot.rag_memory.add_message,
+                platform="discord",
+                scope_id=scope_id,
+                channel_name=f"DM-{message.author.display_name}",
+                author_name=message.author.display_name,
+                author_id=str(message.author.id),
+                content=f"{message.content.strip()}{att_note}".strip(),
+                is_bot=False,
+                external_id=str(message.id),
+            )
+
+        if not user_text and not message.attachments:
             await message.reply(
-                f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa minta aku ajarin sesuatu "
-                "secara terstruktur (bahasa/Kanji + kartu visual), cari gambar web/Fandom, putar musik, "
-                "bikinin dokumen berdesain (.pdf/.docx/.xlsx/.pptx), atau kelola channel server."
+                f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa kirim dokumen/gambar apa pun untuk aku analisis, "
+                "minta ajarin sesuatu secara terstruktur (termasuk kartu Kanji), cari gambar web/Fandom, putar musik, "
+                "bikinin file berdesain (.pdf/.docx/.xlsx/.pptx), atau kelola channel server."
             )
             return
 
+        if not user_text and message.attachments:
+            user_text = "Baca dan analisis dokumen atau gambar terlampir secara menyeluruh dan terstruktur."
+
         logger.info(
-            "Agent dipicu oleh %s di #%s: %s",
+            "Agent dipicu oleh %s di #%s (attachments=%d): %s",
             message.author,
             getattr(message.channel, "name", "dm"),
+            len(message.attachments),
             user_text[:100],
         )
         try:
             async with message.channel.typing():
+                parsed_docs, doc_errors = (
+                    await self._ingest_discord_attachments(message=message, scope_id=scope_id)
+                    if message.attachments
+                    else ([], [])
+                )
                 await self.run_agent(
                     guild=message.guild,
                     channel=message.channel,
                     author=message.author,
                     user_text=user_text,
                     reply_to=message,
+                    parsed_docs=parsed_docs,
+                    doc_errors=doc_errors,
                 )
         except Exception as exc:
             logger.exception("Error saat menjalankan agent")
@@ -759,14 +973,22 @@ class AgentCog(commands.Cog):
 
     @commands.command(name="ask")
     async def prefix_ask(self, ctx: commands.Context, *, prompt: str) -> None:
+        scope_id = make_discord_scope(ctx.guild.id if ctx.guild else None, ctx.channel.id)
         try:
             async with ctx.typing():
+                parsed_docs, doc_errors = (
+                    await self._ingest_discord_attachments(message=ctx.message, scope_id=scope_id)
+                    if ctx.message.attachments
+                    else ([], [])
+                )
                 await self.run_agent(
                     guild=ctx.guild,
                     channel=ctx.channel,
                     author=ctx.author,
                     user_text=prompt,
                     reply_to=ctx.message,
+                    parsed_docs=parsed_docs,
+                    doc_errors=doc_errors,
                 )
         except Exception as exc:
             logger.exception("Error pada !ask")
@@ -774,7 +996,7 @@ class AgentCog(commands.Cog):
 
     @app_commands.command(
         name="ask",
-        description="Ngobrol atau minta bantuan Yume (belajar/Kanji, gambar web, dokumen, musik, kelola server).",
+        description="Ngobrol atau minta bantuan Yume (analisis dokumen, belajar/Kanji, gambar web, musik, server).",
     )
     @app_commands.describe(prompt="Permintaan kamu untuk Yume dalam bahasa alami")
     async def slash_ask(self, interaction: discord.Interaction, prompt: str) -> None:
