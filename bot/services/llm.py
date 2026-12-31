@@ -85,8 +85,10 @@ _WHATSAPP_PLATFORM_NOTE = (
     "- **ATURAN PRIVASI WA MUTLAK:** Chat/grup WhatsApp ini terisolasi 100%. Kamu HANYA bisa melihat riwayat dan dokumen "
     "dari chat/grup WA ini saja. Kamu TIDAK BISA dan DILARANG membaca atau membocorkan chat dari grup WA lain, DM lain, "
     "maupun server Discord mana pun. Jika diminta, tolak dengan sopan.\n"
-    "- Gunakan format teks yang rapi untuk WhatsApp (*tebal* / bullet sederhana; hindari markdown tabel lebar atau menyebut "
-    "slash command Discord seperti `/play` atau `/skills`).\n"
+    "- **FORMAT CHAT WHATSAPP:** Tulis pesan yang ringkas, nyaman dibaca di layar HP, dan gunakan struktur sederhana "
+    "(paragraf pendek, daftar `-` / nomor `1.`, hindari tabel Markdown lebar, dan jangan menyebut slash command Discord "
+    "seperti `/play` atau `/skills`). Untuk penekanan, tetap pakai Markdown standar (`**tebal**`, `_miring_`) karena "
+    "sistem akan mengonversinya otomatis ke format native WhatsApp (`*tebal*`, `_miring_`, `~coret~`).\n"
     "- Kamu tetap bisa membaca & menganalisis dokumen/gambar, meringkas chat grup ini (hari ini / beberapa hari terakhir), "
     "mencari memori obrolan grup ini via RAG, mengajar terstruktur + mengirim kartu Kanji, mencari gambar web/Fandom, "
     "serta membuat dan mengirim file `.pdf`, `.docx`, `.xlsx`, `.pptx` langsung ke WhatsApp."
@@ -924,7 +926,7 @@ def format_user_friendly_llm_error(exc: Exception) -> str:
     text = str(exc)
     if isinstance(exc, APITimeoutError) or "timed out" in text.lower():
         return (
-            "Server AI lagi lambat banget merespons (timeout) dan model cadangan juga belum keburu jawab. "
+            "Respons server AI lagi lambat banget sampai melewati batas waktu tunggu. "
             "Coba kirim ulang sebentar lagi ya!"
         )
     if status == 503 or "503" in text or "UNAVAILABLE" in text:
@@ -980,23 +982,17 @@ class LLMAgentClient:
         model: str,
         reasoning_effort: str = "",
         fallback_models: tuple[str, ...] = (),
-        timeout_seconds: float = 25.0,
+        request_timeout_seconds: float = 25.0,
         max_retries_per_model: int = 2,
-        retry_base_delay: float = 1.0,
+        retry_base_delay: float = 1.5,
     ) -> None:
         self.model = model
         self.reasoning_effort = reasoning_effort.strip().lower()
         self.fallback_models = tuple(m.strip() for m in fallback_models if m.strip() and m.strip() != model)
-        self.timeout_seconds = max(5.0, float(timeout_seconds))
+        self.request_timeout_seconds = max(8.0, float(request_timeout_seconds))
         self.max_retries_per_model = max(1, max_retries_per_model)
         self.retry_base_delay = max(0.0, retry_base_delay)
-        # max_retries=0 disables hidden SDK retries so our fast failover switches to fallback immediately
-        self.client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            max_retries=0,
-            timeout=self.timeout_seconds,
-        )
+        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
 
     async def complete(
         self,
@@ -1011,16 +1007,18 @@ class LLMAgentClient:
 
         for model_idx, model_name in enumerate(models_to_try):
             has_next_fallback = model_idx + 1 < len(models_to_try)
-            # Fail over immediately on 503/429/timeout when a fallback model is available;
-            # only retry multiple times on the last remaining model.
             attempts_for_model = 1 if has_next_fallback else self.max_retries_per_model
-            req_timeout = self.timeout_seconds if has_next_fallback else max(self.timeout_seconds * 2.0, 50.0)
+            timeout_for_model = (
+                self.request_timeout_seconds
+                if has_next_fallback
+                else max(self.request_timeout_seconds, 45.0)
+            )
 
             kwargs: dict[str, Any] = {
                 "model": model_name,
                 "messages": messages,
                 "temperature": 0.4,
-                "timeout": req_timeout,
+                "timeout": timeout_for_model,
             }
             if model_idx == 0 and self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}:
                 kwargs["reasoning_effort"] = self.reasoning_effort
@@ -1042,7 +1040,6 @@ class LLMAgentClient:
                     APIStatusError,
                 ) as exc:
                     status = getattr(exc, "status_code", None)
-                    is_timeout = isinstance(exc, APITimeoutError)
                     is_transient = isinstance(
                         exc,
                         (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError),
@@ -1052,10 +1049,10 @@ class LLMAgentClient:
                         raise
 
                     last_error = exc
-                    reason_label = f"timeout>{int(req_timeout)}s" if is_timeout else f"status={status}"
+                    reason_label = f"timeout>{timeout_for_model:.0f}s" if isinstance(exc, APITimeoutError) else f"status={status}"
                     if has_next_fallback:
                         logger.warning(
-                            "LLM %s gagal (%s), langsung beralih ke fallback %s: %s",
+                            "LLM %s gagal (%s), langsung beralih ke fallback '%s': %s",
                             model_name,
                             reason_label,
                             models_to_try[model_idx + 1],
@@ -1069,7 +1066,7 @@ class LLMAgentClient:
                         attempt + 1,
                         attempts_for_model,
                         reason_label,
-                        str(exc)[:180],
+                        str(exc)[:220],
                     )
                     if is_transient and attempt + 1 < attempts_for_model:
                         if self.retry_base_delay > 0:

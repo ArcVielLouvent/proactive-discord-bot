@@ -21,7 +21,7 @@ from bot.services.llm import (
 )
 from bot.services.media import fetch_image, render_learning_card_png
 from bot.services.rag_memory import make_whatsapp_scope
-from bot.services.wa_formatter import markdown_to_whatsapp
+from bot.services.wa_formatter import format_markdown_for_whatsapp
 from bot.services.web_search import format_image_results, format_search_results
 
 if TYPE_CHECKING:
@@ -249,12 +249,14 @@ class WhatsAppBridgeServer:
 
         if not user_text:
             greeting = (
-                f"Hai! Aku *{self.bot.settings.bot_name}* ✨ Ada yang bisa aku bantu? "
+                f"Hai! Aku **{self.bot.settings.bot_name}** ✨ Ada yang bisa aku bantu? "
                 "Kamu bisa kirim dokumen apa pun (PDF/DOCX/XLSX/PPTX/CSV/gambar) untuk aku analisis, "
                 "minta ringkas chat grup hari ini / beberapa hari terakhir, belajar terstruktur (termasuk kartu Kanji), "
                 "atau bikinin file PDF/Word/PPT."
             )
-            return web.json_response({"should_reply": True, "text": greeting, "attachments": []})
+            return web.json_response(
+                {"should_reply": True, "text": format_markdown_for_whatsapp(greeting), "attachments": []}
+            )
 
         async with self._get_lock(scope_id):
             try:
@@ -272,13 +274,12 @@ class WhatsAppBridgeServer:
                 reply_text = format_user_friendly_llm_error(exc)
                 out_attachments = []
 
-        # Always normalize outgoing text & captions to clean native WhatsApp formatting
-        reply_text = markdown_to_whatsapp(reply_text)
-        for out_att in out_attachments:
-            if out_att.get("caption"):
-                out_att["caption"] = markdown_to_whatsapp(str(out_att["caption"]))
+        formatted_reply = format_markdown_for_whatsapp(reply_text)
+        for att in out_attachments:
+            if att.get("caption"):
+                att["caption"] = format_markdown_for_whatsapp(str(att["caption"]))
 
-        if reply_text:
+        if formatted_reply:
             await asyncio.to_thread(
                 self.bot.rag_memory.add_message,
                 platform="whatsapp",
@@ -286,14 +287,14 @@ class WhatsAppBridgeServer:
                 channel_name=chat_name,
                 author_name=self.bot.settings.bot_name,
                 author_id="bot",
-                content=reply_text[:2500],
+                content=formatted_reply[:2500],
                 is_bot=True,
             )
 
         return web.json_response(
             {
                 "should_reply": True,
-                "text": reply_text,
+                "text": formatted_reply,
                 "attachments": out_attachments,
             }
         )
@@ -345,15 +346,10 @@ class WhatsAppBridgeServer:
 
         transcript = self.bot.rag_memory.format_messages_transcript(msgs, max_chars=14000)
         focus_instruction = f" Fokuskan ringkasan pada: {focus}." if focus else ""
-        style_hint = (
-            "Format khusus chat WhatsApp: gunakan *tebal* (1 bintang), • untuk bullet, tanpa heading # dan tanpa tabel Markdown."
-            if output_format == "chat"
-            else "Format dalam Markdown terstruktur dengan heading #, ##, dan poin rapi."
-        )
         prompt = (
             f"Rangkum percakapan WhatsApp '{chat_name}' ({period_label}, {len(msgs)} pesan) secara objektif & terstruktur "
             "dengan bagian: Ringkasan Utama, Poin Diskusi, Keputusan/Kesimpulan, dan Action Items (jika ada). "
-            f"{style_hint} Jangan mengarang hal yang tidak ada di transkrip.{focus_instruction}\n\nTranskrip:\n{transcript}"
+            f"Jangan mengarang hal yang tidak ada di transkrip.{focus_instruction}\n\nTranskrip:\n{transcript}"
         )
         summary_msg = await self.bot.llm.complete(
             [
@@ -391,7 +387,10 @@ class WhatsAppBridgeServer:
             "caption": f"Ringkasan chat {period_label} ({len(msgs)} pesan)",
             "is_image": False,
         }
-        return f"Ini ya! Ringkasan chat *{period_label}* ({len(msgs)} pesan) sudah aku siapkan (`{generated.filename}`).", [att]
+        return (
+            f"Ini ya! Ringkasan chat **{period_label}** ({len(msgs)} pesan) sudah aku siapkan (`{generated.filename}`).",
+            [att],
+        )
 
     async def _run_whatsapp_agent(
         self,
@@ -624,8 +623,8 @@ class WhatsAppBridgeServer:
                         sent_imgs += 1
 
                     if sent_imgs > 0:
-                        return f"Ini ya, {sent_imgs} gambar untuk *{q or 'permintaanmu'}*:", out_attachments
-                    return f"Maaf ya, aku belum nemu gambar web yang bisa diunduh untuk *{q or 'permintaan itu'}*.", []
+                        return f"Ini ya, {sent_imgs} gambar untuk **{q or 'permintaanmu'}**:", out_attachments
+                    return f"Maaf ya, aku belum nemu gambar web yang bisa diunduh untuk **{q or 'permintaan itu'}**.", []
 
                 elif fn_name == "read_webpage":
                     try:
@@ -658,7 +657,7 @@ class WhatsAppBridgeServer:
                             "is_image": False,
                         }
                     )
-                    return f"Sudah jadi ya! Ini file *{generated.filename}* untukmu:", out_attachments
+                    return f"Sudah jadi ya! Ini file **{generated.filename}** untukmu:", out_attachments
 
                 elif fn_name == "summarize_channel_history":
                     return await self._summarize_wa_history(

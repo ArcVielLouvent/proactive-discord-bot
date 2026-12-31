@@ -11,7 +11,40 @@ from bot.services.doc_reader import parse_document_bytes
 from bot.services.file_generator import create_file
 from bot.services.llm import WHATSAPP_TOOLS
 from bot.services.rag_memory import RAGMemoryStore, make_discord_scope, make_whatsapp_scope
+from bot.services.wa_formatter import format_markdown_for_whatsapp
 from bot.services.wa_server import should_reply_whatsapp
+
+
+def test_format_markdown_for_whatsapp_converts_all_syntax_cleanly() -> None:
+    md = (
+        "## Ringkasan **Hari Ini**\n\n"
+        "--- \n\n"
+        "* **Poin 1**: belajar *Hiragana* dan ~~Romaji~~ dengan ***semangat***.\n"
+        "* **Link**: cek [Repo Yume](https://github.com/ArcVielLouvent/proactive_bot_test)\n"
+        "* **Kode**: jalankan `docker_compose_up` atau hitung 2 * 3 * 4\n\n"
+        "```python\n"
+        "print('**jangan_diubah**')\n"
+        "```\n\n"
+        "| Modul | Status | Catatan |\n"
+        "| :--- | :--- | :--- |\n"
+        "| **RAG** | Aktif | Terisolasi |\n"
+        "| WA | Aktif | Tanpa proaktif |\n"
+    )
+    out = format_markdown_for_whatsapp(md)
+
+    assert "##" not in out
+    assert "**" not in out
+    assert "~~" not in out
+    assert "---" not in out
+    assert "*Ringkasan Hari Ini*" in out
+    assert "- *Poin 1*: belajar _Hiragana_ dan ~Romaji~ dengan *_semangat_*." in out
+    assert "Repo Yume (https://github.com/ArcVielLouvent/proactive_bot_test)" in out
+    assert "`docker_compose_up`" in out
+    assert "2 * 3 * 4" in out
+    assert "```\nprint('**jangan_diubah**')\n```" in out
+    assert "```python" not in out
+    assert "- *RAG* — Status: Aktif | Catatan: Terisolasi" in out
+    assert "- *WA* — Status: Aktif | Catatan: Tanpa proaktif" in out
 
 
 def test_rag_memory_strict_isolation_between_discord_servers_channels_and_whatsapp(tmp_path: Path) -> None:
@@ -80,7 +113,6 @@ def test_rag_memory_strict_isolation_between_discord_servers_channels_and_whatsa
             timestamp=now - 600,
         )
 
-        # Platform mismatch guard raises ValueError
         with pytest.raises(ValueError):
             store.add_message(
                 platform="whatsapp",
@@ -91,17 +123,14 @@ def test_rag_memory_strict_isolation_between_discord_servers_channels_and_whatsa
                 content="cross-platform injection",
             )
 
-        # Discord Server 1 Ch 1 cannot see Ch 2 automatically, nor Server 2, nor WA
         assert store.search_messages(dc_server1_ch1, "jadwal rapat") == []
         assert store.search_messages(dc_server1_ch1, "praktikum lab") == []
         assert len(store.search_messages(dc_server1_ch1, "deadline KPL")) == 1
 
-        # Discord Server 2 cannot see Server 1
         s2_hits = store.search_messages(dc_server2_ch1, "jadwal rapat")
         assert len(s2_hits) == 1
         assert "server 2" in s2_hits[0].content
 
-        # WhatsApp Group A, Group B, and DM are 100% isolated from each other & Discord
         wa_a_hits = store.search_messages(wa_group_a, "praktikum")
         assert len(wa_a_hits) == 1
         assert "gedung D" in wa_a_hits[0].content
@@ -111,7 +140,6 @@ def test_rag_memory_strict_isolation_between_discord_servers_channels_and_whatsa
         assert len(wa_dm_hits) == 1
         assert "Catatan pribadi" in wa_dm_hits[0].content
 
-        # Timeframe filter: today_only vs days
         old_ts = now - (5 * 86400)
         store.add_message(
             platform="whatsapp",
@@ -168,31 +196,26 @@ def test_discord_cross_channel_same_server_rbac_and_cross_server_block() -> None
     guild1.text_channels = [ch1, ch2_public, ch3_admin_secret]
     guild1.get_channel_or_thread = lambda cid: {11: ch1, 12: ch2_public, 13: ch3_admin_secret}.get(cid)
 
-    # 1. Default (empty requested_channel) -> stays on ch1
     target, scope, err = resolve_authorized_discord_scope(
         guild=guild1, current_channel=ch1, author=member_user, requested_channel=""
     )
     assert err is None and target is ch1 and scope == "discord:1001:11"
 
-    # 2. Explicit same-server public channel (#pengumuman) -> ALLOWED
     target, scope, err = resolve_authorized_discord_scope(
         guild=guild1, current_channel=ch1, author=member_user, requested_channel="#pengumuman"
     )
     assert err is None and target is ch2_public and scope == "discord:1001:12"
 
-    # 3. Explicit same-server PRIVATE channel (#admin-rahasia) where author has no read perm -> DENIED
     target, scope, err = resolve_authorized_discord_scope(
         guild=guild1, current_channel=ch1, author=member_user, requested_channel="#admin-rahasia"
     )
     assert target is None and scope is None and err is not None
 
-    # 4. Cross-server attempt (using server 2's channel ID) -> DENIED
     target, scope, err = resolve_authorized_discord_scope(
         guild=guild1, current_channel=ch1, author=member_user, requested_channel=f"<#{ch_other_server.id}>"
     )
     assert target is None and scope is None and err is not None
 
-    # 5. DM attempt to read any channel -> DENIED
     dm_ch = SimpleNamespace(id=555, name="dm")
     target, scope, err = resolve_authorized_discord_scope(
         guild=None, current_channel=dm_ch, author=member_user, requested_channel="#pengumuman"
