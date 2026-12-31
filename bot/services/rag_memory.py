@@ -1,0 +1,708 @@
+from __future__ import annotations
+
+import datetime
+import logging
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from bot.services.doc_reader import DocumentChunk
+
+logger = logging.getLogger(__name__)
+
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9_\u3040-\u30ff\u4e00-\u9fff]+")
+
+_STOPWORDS = {
+    "yang",
+    "dan",
+    "di",
+    "ke",
+    "dari",
+    "ini",
+    "itu",
+    "untuk",
+    "pada",
+    "dengan",
+    "tidak",
+    "gak",
+    "ga",
+    "yg",
+    "aja",
+    "saja",
+    "bisa",
+    "apa",
+    "ada",
+    "kamu",
+    "aku",
+    "saya",
+    "kita",
+    "kalian",
+    "mereka",
+    "yume",
+    "tolong",
+    "coba",
+    "the",
+    "and",
+    "for",
+    "with",
+    "this",
+    "that",
+    "what",
+    "from",
+    "about",
+}
+
+
+@dataclass(frozen=True)
+class StoredMessage:
+    id: int
+    platform: str
+    scope_id: str
+    channel_name: str
+    author_name: str
+    author_id: str
+    is_bot: bool
+    content: str
+    created_at: float
+
+
+@dataclass(frozen=True)
+class StoredDocument:
+    id: int
+    platform: str
+    scope_id: str
+    filename: str
+    file_type: str
+    uploaded_by: str
+    page_count: int
+    char_count: int
+    chunk_count: int
+    summary: str
+    created_at: float
+
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    filename: str
+    section_label: str
+    chunk_index: int
+    content: str
+    score: float
+
+
+def make_discord_scope(guild_id: int | None, channel_id: int) -> str:
+    if guild_id:
+        return f"discord:{guild_id}:{channel_id}"
+    return f"discord:dm:{channel_id}"
+
+
+def make_whatsapp_scope(chat_jid: str) -> str:
+    cleaned = (chat_jid or "").strip().lower()
+    return f"wa:{cleaned}"
+
+
+def _build_fts_query(raw_query: str, *, max_terms: int = 8) -> str:
+    """Safely convert arbitrary user text into an FTS5 OR query without syntax errors."""
+    tokens = _TOKEN_RE.findall((raw_query or "").lower())
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if len(tok) < 2 and not ("\u3040" <= tok <= "\u9fff"):
+            continue
+        if tok in _STOPWORDS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            filtered.append(tok)
+        if len(filtered) >= max_terms:
+            break
+
+    if not filtered:
+        # Fall back to any alphanumeric token if all were stopwords
+        for tok in tokens:
+            if tok not in seen:
+                seen.add(tok)
+                filtered.append(tok)
+            if len(filtered) >= 4:
+                break
+
+    if not filtered:
+        return ""
+    return " OR ".join(f'"{tok}"' for tok in filtered)
+
+
+def _format_local_ts(ts: float, tz_offset_hours: int = 7) -> str:
+    tz = datetime.timezone(datetime.timedelta(hours=tz_offset_hours))
+    return datetime.datetime.fromtimestamp(ts, tz=tz).strftime("%Y-%m-%d %H:%M")
+
+
+class RAGMemoryStore:
+    """Lightweight, strictly-scoped SQLite + FTS5 (BM25) RAG store for Discord & WhatsApp messages and documents.
+
+    Strict isolation by `scope_id` guarantees memories from WhatsApp groups/DMs and Discord channels
+    never bleed into each other, preventing cross-chat hallucination even under heavy concurrent usage.
+    """
+
+    def __init__(
+        self,
+        db_path: Path | str = "data/yume_memory.db",
+        *,
+        retention_days: int = 30,
+        tz_offset_hours: int = 7,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.retention_days = max(1, retention_days)
+        self.tz_offset_hours = tz_offset_hours
+        self._lock = threading.RLock()
+        self._last_prune_at: float = 0.0
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
+                PRAGMA foreign_keys=ON;
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    author_name TEXT NOT NULL,
+                    author_id TEXT NOT NULL DEFAULT '',
+                    is_bot INTEGER NOT NULL DEFAULT 0,
+                    content TEXT NOT NULL,
+                    external_id TEXT DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_scope_time
+                    ON messages(scope_id, created_at DESC);
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_scope_ext
+                    ON messages(scope_id, external_id)
+                    WHERE external_id != '';
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    content,
+                    author_name,
+                    content='messages',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, content, author_name)
+                    VALUES (new.id, new.content, new.author_name);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, content, author_name)
+                    VALUES ('delete', old.id, old.content, old.author_name);
+                END;
+
+                CREATE TABLE IF NOT EXISTS documents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    file_type TEXT NOT NULL,
+                    uploaded_by TEXT NOT NULL DEFAULT '',
+                    page_count INTEGER NOT NULL DEFAULT 1,
+                    char_count INTEGER NOT NULL DEFAULT 0,
+                    chunk_count INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_documents_scope_time
+                    ON documents(scope_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS document_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    scope_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    section_label TEXT NOT NULL DEFAULT '',
+                    chunk_index INTEGER NOT NULL DEFAULT 0,
+                    content TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_doc_chunks_scope_doc
+                    ON document_chunks(scope_id, doc_id, chunk_index);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5(
+                    content,
+                    filename,
+                    section_label,
+                    content='document_chunks',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS doc_chunks_ai AFTER INSERT ON document_chunks BEGIN
+                    INSERT INTO document_chunks_fts(rowid, content, filename, section_label)
+                    VALUES (new.id, new.content, new.filename, new.section_label);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS doc_chunks_ad AFTER DELETE ON document_chunks BEGIN
+                    INSERT INTO document_chunks_fts(document_chunks_fts, rowid, content, filename, section_label)
+                    VALUES ('delete', old.id, old.content, old.filename, old.section_label);
+                END;
+                """
+            )
+            self._conn.commit()
+
+    def _maybe_prune(self, now: float) -> None:
+        if (now - self._last_prune_at) < 3600:
+            return
+        self._last_prune_at = now
+        cutoff = now - (self.retention_days * 86400)
+        try:
+            self._conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
+            self._conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning("Prune RAG messages gagal: %s", exc)
+
+    def add_message(
+        self,
+        *,
+        platform: str,
+        scope_id: str,
+        channel_name: str,
+        author_name: str,
+        author_id: str,
+        content: str,
+        is_bot: bool = False,
+        external_id: str = "",
+        timestamp: float | None = None,
+    ) -> int | None:
+        cleaned = (content or "").strip()
+        if not cleaned or not scope_id:
+            return None
+
+        ts = time.time() if timestamp is None else float(timestamp)
+        with self._lock:
+            self._maybe_prune(time.time())
+            try:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO messages
+                        (platform, scope_id, channel_name, author_name, author_id, is_bot, content, external_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        platform,
+                        scope_id,
+                        (channel_name or "")[:120],
+                        (author_name or "User")[:100],
+                        str(author_id or "")[:80],
+                        1 if is_bot else 0,
+                        cleaned[:3500],
+                        (external_id or "")[:120],
+                        ts,
+                    ),
+                )
+                self._conn.commit()
+                return cur.lastrowid if cur.rowcount > 0 else None
+            except sqlite3.Error as exc:
+                logger.warning("Gagal menyimpan pesan ke RAG DB: %s", exc)
+                return None
+
+    def get_recent_messages(self, scope_id: str, *, limit: int = 12) -> list[StoredMessage]:
+        clamped = max(1, min(100, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at
+                FROM messages
+                WHERE scope_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (scope_id, clamped),
+            ).fetchall()
+
+        result = [
+            StoredMessage(
+                id=int(r["id"]),
+                platform=str(r["platform"]),
+                scope_id=str(r["scope_id"]),
+                channel_name=str(r["channel_name"]),
+                author_name=str(r["author_name"]),
+                author_id=str(r["author_id"]),
+                is_bot=bool(r["is_bot"]),
+                content=str(r["content"]),
+                created_at=float(r["created_at"]),
+            )
+            for r in reversed(rows)
+        ]
+        return result
+
+    def get_messages_by_timeframe(
+        self,
+        scope_id: str,
+        *,
+        today_only: bool = False,
+        days: int = 0,
+        hours: int = 0,
+        limit: int = 200,
+        now: float | None = None,
+    ) -> list[StoredMessage]:
+        """Deterministically fetch messages from today (local TZ) or last N days/hours within ONE scope."""
+        clamped = max(1, min(500, limit))
+        current = time.time() if now is None else float(now)
+
+        if today_only:
+            tz = datetime.timezone(datetime.timedelta(hours=self.tz_offset_hours))
+            dt_now = datetime.datetime.fromtimestamp(current, tz=tz)
+            start_of_day = dt_now.replace(hour=0, minute=0, second=0, microsecond=0)
+            since_ts = start_of_day.timestamp()
+        elif days > 0:
+            since_ts = current - (days * 86400)
+        elif hours > 0:
+            since_ts = current - (hours * 3600)
+        else:
+            since_ts = 0.0
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at
+                FROM messages
+                WHERE scope_id = ? AND created_at >= ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (scope_id, since_ts, clamped),
+            ).fetchall()
+
+        return [
+            StoredMessage(
+                id=int(r["id"]),
+                platform=str(r["platform"]),
+                scope_id=str(r["scope_id"]),
+                channel_name=str(r["channel_name"]),
+                author_name=str(r["author_name"]),
+                author_id=str(r["author_id"]),
+                is_bot=bool(r["is_bot"]),
+                content=str(r["content"]),
+                created_at=float(r["created_at"]),
+            )
+            for r in reversed(rows)
+        ]
+
+    def search_messages(
+        self,
+        scope_id: str,
+        query: str,
+        *,
+        days: int | None = None,
+        limit: int = 8,
+        exclude_ids: set[int] | None = None,
+        now: float | None = None,
+    ) -> list[StoredMessage]:
+        """Search past messages strictly inside `scope_id` using SQLite FTS5 BM25 + recency."""
+        fts_query = _build_fts_query(query)
+        if not fts_query:
+            return []
+
+        clamped = max(1, min(30, limit))
+        current = time.time() if now is None else float(now)
+        since_ts = (current - days * 86400) if (days and days > 0) else 0.0
+        skip = exclude_ids or set()
+
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT m.id, m.platform, m.scope_id, m.channel_name, m.author_name,
+                           m.author_id, m.is_bot, m.content, m.created_at,
+                           bm25(messages_fts) AS rank
+                    FROM messages_fts
+                    JOIN messages m ON m.id = messages_fts.rowid
+                    WHERE messages_fts MATCH ?
+                      AND m.scope_id = ?
+                      AND m.created_at >= ?
+                    ORDER BY rank ASC, m.created_at DESC
+                    LIMIT ?
+                    """,
+                    (fts_query, scope_id, since_ts, clamped + len(skip) + 4),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                logger.warning("FTS5 search_messages gagal untuk '%s': %s", fts_query, exc)
+                return []
+
+        results: list[StoredMessage] = []
+        for r in rows:
+            mid = int(r["id"])
+            if mid in skip:
+                continue
+            results.append(
+                StoredMessage(
+                    id=mid,
+                    platform=str(r["platform"]),
+                    scope_id=str(r["scope_id"]),
+                    channel_name=str(r["channel_name"]),
+                    author_name=str(r["author_name"]),
+                    author_id=str(r["author_id"]),
+                    is_bot=bool(r["is_bot"]),
+                    content=str(r["content"]),
+                    created_at=float(r["created_at"]),
+                )
+            )
+            if len(results) >= clamped:
+                break
+        return results
+
+    def index_document(
+        self,
+        *,
+        platform: str,
+        scope_id: str,
+        filename: str,
+        file_type: str,
+        uploaded_by: str,
+        chunks: list[DocumentChunk],
+        summary: str = "",
+        page_count: int = 1,
+        char_count: int = 0,
+        timestamp: float | None = None,
+    ) -> int:
+        """Index a parsed document and its chunks strictly under `scope_id` (replaces duplicate filename in same scope)."""
+        ts = time.time() if timestamp is None else float(timestamp)
+        with self._lock:
+            # Replace older copy with exact same filename in the same chat scope so RAG never gets stale duplicates
+            self._conn.execute(
+                "DELETE FROM documents WHERE scope_id = ? AND lower(filename) = lower(?)",
+                (scope_id, filename),
+            )
+            cur = self._conn.execute(
+                """
+                INSERT INTO documents
+                    (platform, scope_id, filename, file_type, uploaded_by, page_count, char_count, chunk_count, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    platform,
+                    scope_id,
+                    filename[:160],
+                    file_type[:20],
+                    uploaded_by[:100],
+                    page_count,
+                    char_count,
+                    len(chunks),
+                    summary[:500],
+                    ts,
+                ),
+            )
+            doc_id = int(cur.lastrowid)
+            if chunks:
+                self._conn.executemany(
+                    """
+                    INSERT INTO document_chunks (doc_id, scope_id, filename, section_label, chunk_index, content)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (doc_id, scope_id, filename[:160], ch.section_label[:120], ch.chunk_index, ch.content)
+                        for ch in chunks
+                    ],
+                )
+            self._conn.commit()
+            return doc_id
+
+    def list_documents(self, scope_id: str, *, limit: int = 15) -> list[StoredDocument]:
+        clamped = max(1, min(50, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, platform, scope_id, filename, file_type, uploaded_by,
+                       page_count, char_count, chunk_count, summary, created_at
+                FROM documents
+                WHERE scope_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (scope_id, clamped),
+            ).fetchall()
+
+        return [
+            StoredDocument(
+                id=int(r["id"]),
+                platform=str(r["platform"]),
+                scope_id=str(r["scope_id"]),
+                filename=str(r["filename"]),
+                file_type=str(r["file_type"]),
+                uploaded_by=str(r["uploaded_by"]),
+                page_count=int(r["page_count"]),
+                char_count=int(r["char_count"]),
+                chunk_count=int(r["chunk_count"]),
+                summary=str(r["summary"]),
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_document_chunks(self, scope_id: str, filename: str, *, limit: int = 8) -> list[RetrievedChunk]:
+        clamped = max(1, min(25, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT filename, section_label, chunk_index, content
+                FROM document_chunks
+                WHERE scope_id = ? AND lower(filename) LIKE lower(?)
+                ORDER BY chunk_index ASC
+                LIMIT ?
+                """,
+                (scope_id, f"%{filename.strip()}%", clamped),
+            ).fetchall()
+        return [
+            RetrievedChunk(
+                filename=str(r["filename"]),
+                section_label=str(r["section_label"]),
+                chunk_index=int(r["chunk_index"]),
+                content=str(r["content"]),
+                score=1.0,
+            )
+            for r in rows
+        ]
+
+    def search_documents(
+        self,
+        scope_id: str,
+        query: str,
+        *,
+        filename: str = "",
+        limit: int = 5,
+    ) -> list[RetrievedChunk]:
+        """Search indexed document chunks strictly inside `scope_id` using FTS5 BM25."""
+        fts_query = _build_fts_query(query)
+        clamped = max(1, min(15, limit))
+
+        if not fts_query:
+            if filename.strip():
+                return self.get_document_chunks(scope_id, filename, limit=clamped)
+            return []
+
+        with self._lock:
+            try:
+                if filename.strip():
+                    rows = self._conn.execute(
+                        """
+                        SELECT c.filename, c.section_label, c.chunk_index, c.content,
+                               bm25(document_chunks_fts) AS rank
+                        FROM document_chunks_fts
+                        JOIN document_chunks c ON c.id = document_chunks_fts.rowid
+                        WHERE document_chunks_fts MATCH ?
+                          AND c.scope_id = ?
+                          AND lower(c.filename) LIKE lower(?)
+                        ORDER BY rank ASC, c.chunk_index ASC
+                        LIMIT ?
+                        """,
+                        (fts_query, scope_id, f"%{filename.strip()}%", clamped),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT c.filename, c.section_label, c.chunk_index, c.content,
+                               bm25(document_chunks_fts) AS rank
+                        FROM document_chunks_fts
+                        JOIN document_chunks c ON c.id = document_chunks_fts.rowid
+                        WHERE document_chunks_fts MATCH ?
+                          AND c.scope_id = ?
+                        ORDER BY rank ASC, c.chunk_index ASC
+                        LIMIT ?
+                        """,
+                        (fts_query, scope_id, clamped),
+                    ).fetchall()
+            except sqlite3.Error as exc:
+                logger.warning("FTS5 search_documents gagal untuk '%s': %s", fts_query, exc)
+                return []
+
+        results = [
+            RetrievedChunk(
+                filename=str(r["filename"]),
+                section_label=str(r["section_label"]),
+                chunk_index=int(r["chunk_index"]),
+                content=str(r["content"]),
+                score=float(-r["rank"]),
+            )
+            for r in rows
+        ]
+        # If exact FTS match returned nothing but user specified a filename, return its first chunks
+        if not results and filename.strip():
+            return self.get_document_chunks(scope_id, filename, limit=clamped)
+        return results
+
+    def build_rag_context(
+        self,
+        scope_id: str,
+        query: str,
+        *,
+        exclude_message_ids: set[int] | None = None,
+        max_msg_hits: int = 4,
+        max_doc_hits: int = 4,
+        max_chars: int = 4200,
+    ) -> str:
+        """Build a strictly-scoped, grounded RAG context block so Yume never hallucinates across chats."""
+        blocks: list[str] = []
+
+        msg_hits = self.search_messages(
+            scope_id,
+            query,
+            limit=max_msg_hits,
+            exclude_ids=exclude_message_ids,
+        )
+        if msg_hits:
+            lines = [
+                f"- [{_format_local_ts(m.created_at, self.tz_offset_hours)}] {m.author_name}: {m.content[:320]}"
+                for m in msg_hits
+            ]
+            blocks.append("### Memori Obrolan Relevan (Khusus Chat/Channel Ini)\n" + "\n".join(lines))
+
+        doc_hits = self.search_documents(scope_id, query, limit=max_doc_hits)
+        if doc_hits:
+            doc_lines = [
+                f"- [Dokumen: `{d.filename}` | {d.section_label}]\n  {d.content[:650]}"
+                for d in doc_hits
+            ]
+            blocks.append("### Kutipan Dokumen Terindeks (Khusus Chat/Channel Ini)\n" + "\n".join(doc_lines))
+
+        # Also list active indexed docs briefly if any exist in this scope so the LLM knows what files are available
+        docs = self.list_documents(scope_id, limit=5)
+        if docs:
+            doc_inventory = ", ".join(f"`{d.filename}` ({d.file_type.upper()})" for d in docs)
+            blocks.append(f"### Daftar Dokumen Tersimpan di Chat Ini\n{doc_inventory}")
+
+        if not blocks:
+            return ""
+
+        combined = (
+            "## KONTEKS RAG TERISOLASI (HANYA DARI CHAT/CHANNEL INI)\n"
+            "Aturan Anti-Halusinasi: Gunakan informasi di bawah hanya jika benar-benar relevan dengan pertanyaan user. "
+            "Jangan pernah mencampur atau mengarang fakta dari chat/server lain. Jika informasi tidak ada di konteks ini, "
+            "katakan jujur atau panggil tool `search_chat_memory` / `search_documents`.\n\n"
+            + "\n\n".join(blocks)
+        )
+        return combined[:max_chars]
+
+    def format_messages_transcript(self, messages: list[StoredMessage], *, max_chars: int = 12000) -> str:
+        lines = [
+            f"[{_format_local_ts(m.created_at, self.tz_offset_hours)}] {m.author_name}: {m.content[:400]}"
+            for m in messages
+            if m.content.strip()
+        ]
+        return "\n".join(lines)[:max_chars]

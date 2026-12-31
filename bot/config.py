@@ -94,7 +94,16 @@ class Settings:
     proactive_help_delay_seconds: int = 900
     audit_log_channel_id: int | None = None
     max_tool_iterations: int = 8
-    memory_window_size: int = 10
+    memory_window_size: int = 12
+    # RAG persistent memory (shared SQLite FTS5 store, strictly scoped per platform/chat)
+    rag_db_path: str = "data/yume_memory.db"
+    rag_retention_days: int = 30
+    tz_offset_hours: int = 7
+    # WhatsApp Baileys Bridge (runs concurrently with Discord; proactive disabled on WA)
+    wa_enabled: bool = True
+    wa_bridge_port: int = 8765
+    wa_bridge_secret: str = "yume-local-bridge"
+    wa_allowed_jids: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, *, load_file: bool = True) -> Settings:
@@ -141,7 +150,14 @@ class Settings:
             proactive_help_delay_seconds=max(30, _parse_int(os.getenv("PROACTIVE_HELP_DELAY_SECONDS"), 900)),
             audit_log_channel_id=_parse_optional_int(os.getenv("AUDIT_LOG_CHANNEL_ID")),
             max_tool_iterations=max(1, min(12, _parse_int(os.getenv("MAX_TOOL_ITERATIONS"), 8))),
-            memory_window_size=max(2, min(30, _parse_int(os.getenv("MEMORY_WINDOW_SIZE"), 10))),
+            memory_window_size=max(2, min(30, _parse_int(os.getenv("MEMORY_WINDOW_SIZE"), 12))),
+            rag_db_path=os.getenv("RAG_DB_PATH", "data/yume_memory.db").strip() or "data/yume_memory.db",
+            rag_retention_days=max(1, _parse_int(os.getenv("RAG_RETENTION_DAYS"), 30)),
+            tz_offset_hours=_parse_int(os.getenv("TZ_OFFSET_HOURS"), 7),
+            wa_enabled=_parse_bool(os.getenv("WA_ENABLED"), True),
+            wa_bridge_port=_parse_int(os.getenv("WA_BRIDGE_PORT"), 8765),
+            wa_bridge_secret=os.getenv("WA_BRIDGE_SECRET", "yume-local-bridge").strip() or "yume-local-bridge",
+            wa_allowed_jids=_parse_str_tuple(os.getenv("WA_ALLOWED_JIDS"), ()),
         )
 
     def validate_runtime(self) -> None:
