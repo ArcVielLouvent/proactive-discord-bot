@@ -67,6 +67,7 @@ class StoredMessage:
     is_bot: bool
     content: str
     created_at: float
+    external_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -121,7 +122,6 @@ def _build_fts_query(raw_query: str, *, max_terms: int = 8) -> str:
             break
 
     if not filtered:
-        # Fall back to any alphanumeric token if all were stopwords
         for tok in tokens:
             if tok not in seen:
                 seen.add(tok)
@@ -327,7 +327,7 @@ class RAGMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at
+                SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at, external_id
                 FROM messages
                 WHERE scope_id = ?
                 ORDER BY created_at DESC, id DESC
@@ -336,7 +336,7 @@ class RAGMemoryStore:
                 (scope_id, clamped),
             ).fetchall()
 
-        result = [
+        return [
             StoredMessage(
                 id=int(r["id"]),
                 platform=str(r["platform"]),
@@ -347,10 +347,10 @@ class RAGMemoryStore:
                 is_bot=bool(r["is_bot"]),
                 content=str(r["content"]),
                 created_at=float(r["created_at"]),
+                external_id=str(r["external_id"] or ""),
             )
             for r in reversed(rows)
         ]
-        return result
 
     def get_messages_by_timeframe(
         self,
@@ -381,7 +381,7 @@ class RAGMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at
+                SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at, external_id
                 FROM messages
                 WHERE scope_id = ? AND created_at >= ?
                 ORDER BY created_at DESC, id DESC
@@ -401,6 +401,7 @@ class RAGMemoryStore:
                 is_bot=bool(r["is_bot"]),
                 content=str(r["content"]),
                 created_at=float(r["created_at"]),
+                external_id=str(r["external_id"] or ""),
             )
             for r in reversed(rows)
         ]
@@ -430,7 +431,7 @@ class RAGMemoryStore:
                 rows = self._conn.execute(
                     """
                     SELECT m.id, m.platform, m.scope_id, m.channel_name, m.author_name,
-                           m.author_id, m.is_bot, m.content, m.created_at,
+                           m.author_id, m.is_bot, m.content, m.created_at, m.external_id,
                            bm25(messages_fts) AS rank
                     FROM messages_fts
                     JOIN messages m ON m.id = messages_fts.rowid
@@ -462,6 +463,7 @@ class RAGMemoryStore:
                     is_bot=bool(r["is_bot"]),
                     content=str(r["content"]),
                     created_at=float(r["created_at"]),
+                    external_id=str(r["external_id"] or ""),
                 )
             )
             if len(results) >= clamped:
@@ -485,7 +487,6 @@ class RAGMemoryStore:
         """Index a parsed document and its chunks strictly under `scope_id` (replaces duplicate filename in same scope)."""
         ts = time.time() if timestamp is None else float(timestamp)
         with self._lock:
-            # Replace older copy with exact same filename in the same chat scope so RAG never gets stale duplicates
             self._conn.execute(
                 "DELETE FROM documents WHERE scope_id = ? AND lower(filename) = lower(?)",
                 (scope_id, filename),
@@ -642,7 +643,6 @@ class RAGMemoryStore:
             )
             for r in rows
         ]
-        # If exact FTS match returned nothing but user specified a filename, return its first chunks
         if not results and filename.strip():
             return self.get_document_chunks(scope_id, filename, limit=clamped)
         return results
@@ -681,7 +681,6 @@ class RAGMemoryStore:
             ]
             blocks.append("### Kutipan Dokumen Terindeks (Khusus Chat/Channel Ini)\n" + "\n".join(doc_lines))
 
-        # Also list active indexed docs briefly if any exist in this scope so the LLM knows what files are available
         docs = self.list_documents(scope_id, limit=5)
         if docs:
             doc_inventory = ", ".join(f"`{d.filename}` ({d.file_type.upper()})" for d in docs)

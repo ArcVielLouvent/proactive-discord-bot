@@ -7,8 +7,10 @@ from bot.config import Settings
 from bot.services.llm import (
     AGENT_TOOLS,
     SYSTEM_PROMPT,
+    WHATSAPP_TOOLS,
     ChannelMemory,
     LLMAgentClient,
+    build_multimodal_user_message,
     build_system_prompt,
     format_user_friendly_llm_error,
     serialize_assistant_tool_message,
@@ -20,9 +22,16 @@ def test_yume_persona_in_system_prompt() -> None:
     assert "Yume" in SYSTEM_PROMPT
     assert "cewek" in SYSTEM_PROMPT.lower()
     assert "'aku'" in SYSTEM_PROMPT
-    combined = build_system_prompt("- `docx`: Word docs", "## PRELOADED\nUse clean layout.")
+    combined = build_system_prompt(
+        "- `docx`: Word docs",
+        "## PRELOADED\nUse clean layout.",
+        rag_context="## KONTEKS RAG TERISOLASI\n- Info tes",
+        platform="whatsapp",
+    )
     assert "docx" in combined
     assert "PRELOADED" in combined
+    assert "KONTEKS RAG TERISOLASI" in combined
+    assert "WHATSAPP" in combined
 
 
 def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
@@ -37,8 +46,8 @@ def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
     assert serialized["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "sig_abc123"
 
 
-def test_agent_tools_schema_integrity() -> None:
-    assert len(AGENT_TOOLS) == 20
+def test_agent_and_whatsapp_tools_schema_integrity() -> None:
+    assert len(AGENT_TOOLS) == 23
     names = set()
     for tool in AGENT_TOOLS:
         assert tool["type"] == "function"
@@ -53,11 +62,32 @@ def test_agent_tools_schema_integrity() -> None:
         "load_skill",
         "read_skill_resource",
         "sync_skills",
+        "search_chat_memory",
+        "search_documents",
+        "list_documents",
         "search_images",
         "display_web_images",
         "edit_channel",
         "render_learning_card",
     }.issubset(names)
+
+    wa_names = {t["function"]["name"] for t in WHATSAPP_TOOLS}
+    assert "search_chat_memory" in wa_names
+    assert "search_documents" in wa_names
+    assert "generate_file" in wa_names
+    assert "render_learning_card" in wa_names
+    assert "create_channel" not in wa_names
+    assert "play_music" not in wa_names
+
+
+def test_build_multimodal_user_message() -> None:
+    plain = build_multimodal_user_message("Halo")
+    assert plain == {"role": "user", "content": "Halo"}
+
+    mm = build_multimodal_user_message("Analisis ini", ["data:image/png;base64,AAAA"])
+    assert isinstance(mm["content"], list)
+    assert mm["content"][0]["type"] == "text"
+    assert mm["content"][1]["type"] == "image_url"
 
 
 def test_split_discord_message_respects_limit() -> None:
@@ -83,6 +113,7 @@ def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     settings = Settings.from_env(load_file=False)
     assert settings.llm_fallback_models == ("gemini-3.5-flash-lite",)
+    assert settings.wa_enabled is True
     with pytest.raises(RuntimeError):
         settings.validate_runtime()
 

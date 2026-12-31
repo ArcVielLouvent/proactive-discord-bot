@@ -29,13 +29,29 @@ services:
     environment:
       - LAVALINK_URI=http://lavalink:2333
     volumes:
-      - yume-skills:/app/data/skills
+      - ./data:/app/data
+    networks:
+      - bot-net
+
+  wa-bridge:
+    build: ./wa-bridge
+    container_name: yume-wa-bridge
+    restart: unless-stopped
+    depends_on:
+      - bot
+    env_file:
+      - .env
+    environment:
+      - BOT_API_URL=http://bot:${WA_BRIDGE_PORT:-8765}
+      - WA_AUTH_DIR=/app/auth
+    volumes:
+      - wa-auth:/app/auth
     networks:
       - bot-net
 
 volumes:
   lavalink-plugins:
-  yume-skills:
+  wa-auth:
 
 networks:
   bot-net:

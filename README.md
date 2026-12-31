@@ -1,32 +1,32 @@
-# Yume — Proactive Discord Bot
+# Yume — Multi-Platform Proactive AI Bot (Discord + WhatsApp)
 
-**Yume** adalah bot Discord AI proaktif berkarakter cewek yang ramah, hangat, dan sigap, dibangun dengan arsitektur **Event-Driven + LLM Tool Calling + Agent Skills Registry + Proactive Discussion Engine** dengan 6 kemampuan inti:
+**Yume** adalah asisten AI berkarakter cewek yang ramah, hangat, dan sigap, berjalan **24/7 secara bersamaan di Discord dan WhatsApp** dalam satu deployment Docker hemat RAM (cocok untuk GCP `e2-micro`).
 
-1. **Proaktif Ikut Nimbrung & Berdiskusi (Tanpa Perlu Di-Tag, Diam Saat Sepi)** — Yume menyimak obrolan aktif di channel (2-layer filter hemat token + debounce 3 detik + keputusan `[PASS]` mandiri). Saat server/channel ramai berdiskusi, ada yang melempar pertanyaan/opini terbuka, atau obrolan nyambung dengan Yume, ia langsung ikut nimbrung singkat dan natural. Saat channel sepi atau cuma pesan receh (`p`, `wkwk`, `ok`), Yume diam 100%. Bisa dikontrol langsung lewat `/proactive status`, `/proactive toggle`, dan `/proactive channel`.
-2. **Sistem Skill Terintegrasi Langsung dari Repo Publik GitHub (`SKILL.md`)** — Yume otomatis menarik dan mengindeks **34+ skill** berstandar terbuka dari **`anthropics/skills`** (`pdf`, `docx`, `pptx`, `xlsx`, `theme-factory`, `canvas-design`, `frontend-design`, `doc-coauthoring`, `internal-comms`, dll.) dan **`obra/superpowers`** (`brainstorming`, `writing-plans`, `systematic-debugging`, dll.) tanpa rate-limit REST API, dengan auto-loading wajib sesuai jenis tugas.
-3. **Engine Pembuat Dokumen Berdesain + Gambar + Grafik** — Menghasilkan dokumen publikasi siap unduh langsung ke Discord: **PDF via WeasyPrint (HTML+CSS)**, **Word (`.docx`)**, **PowerPoint 16:9 + kartu KPI (`.pptx`)**, **Excel multi-sheet + formula + native chart (`.xlsx`)**, **HTML (`.html`)**, **Markdown (`.md`)**, **CSV (`.csv`)**, dan **TXT (`.txt`)**, lengkap dengan pencarian gambar web (`search_images`) dan grafik visual otomatis.
-4. **Musik Multi-Platform + NLP Anti-Salah** — Didukung **Lavalink v4 + youtube-plugin 1.18.2 + LavaSrc 4.8.3** dengan scoring anti-mismatch dan **Discord Select Menu** disambiguasi.
-5. **Moderasi & Server Management Aman (NLP + RBAC + Konfirmasi)** — Pembuatan/penghapusan channel, timeout/kick/ban, purge pesan, dan manajemen role dengan validasi permission + hierarki role (`bot/services/rbac.py`) serta **tombol Konfirmasi (`Eksekusi` / `Batal`)**.
-6. **Web Search + Page Reader + Auto-Mod Layer 1** — Multi-provider search (**Tavily -> Brave -> DuckDuckGo**), pembaca halaman (**r.jina.ai** + **BeautifulSoup4** anti-SSRF), auto-delete scam/phishing, proteksi flood, dan *Unanswered Question Helper* untuk `#help`.
+## Fitur Utama
+
+1. **Scoped RAG Memory Anti-Halusinasi (SQLite FTS5)** — Memori percakapan & dokumen **terisolasi ketat per channel Discord dan per chat/grup WhatsApp** (`data/yume_memory.db`). Yume bisa mencari diskusi lama (`search_chat_memory`) serta meringkas chat **hari ini** atau **N hari terakhir** ke chat/PDF/DOCX tanpa pernah mencampur memori antar grup/platform.
+2. **Pembaca & Analisis Dokumen Universal + Vision** — Cukup unggah file apa pun di **Discord maupun WhatsApp**: **PDF, Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`), CSV/TSV, HTML, JSON/YAML/Kode/Teks, arsip `.zip`, dan gambar/screenshot** (dibaca dengan Gemini Vision). Dokumen otomatis terindeks ke RAG channel/chat tersebut sehingga bisa ditanya lanjutan tanpa upload ulang.
+3. **WhatsApp Sidecar Ringan (Baileys v7 — Grup & DM)** — Jalan berbarengan dengan Discord tanpa browser Chromium (~50–80 MB RAM), sesi tersimpan di Docker volume `wa-auth` + auto-reconnect 24/7. Mode proaktif **dimatikan total** di WhatsApp:
+   - **DM WA:** Langsung chat seperti biasa tanpa perlu tag.
+   - **Grup WA:** Cukup awali dengan `yume ...` (tanpa repot tag `@628xxx`) atau reply pesan Yume.
+4. **Proaktif Ikut Nimbrung (Khusus Discord)** — Ikut berdiskusi alami saat channel ramai dan diam total saat sepi (`/proactive status|toggle|channel`).
+5. **Sistem Skill GitHub + Pembelajaran Terstruktur (`structured-learning`)** — 35+ skill otomatis (`anthropics/skills`, `obra/superpowers`, plus skill lokal `structured-learning`) lengkap dengan generator **kartu visual Kanji/Hiragana/Katakana** (grid latihan menulis 4-kuadran, guratan, bacaan, contoh).
+6. **Generator Dokumen Berdesain + Gambar Web/Fandom + Musik Lavalink + Moderasi RBAC** — PDF WeasyPrint HTML/CSS, DOCX/PPTX/XLSX bertema + grafik, pencarian gambar Fandom/Wiki/web, musik Lavalink v4 (`youtube-plugin 2.0.0-rc.1`) + auto-leave voice, serta manajemen channel (`create_channel`, `edit_channel`, `delete_channel`) dengan konfirmasi tombol.
 
 ---
 
-## Quick Start (Docker Compose — GCP / Server)
+## Quick Start (GCP `e2-micro` — Discord + WhatsApp Bersamaan)
 
 ```bash
 git clone https://github.com/ArcVielLouvent/proactive-discord-bot.git
 cd proactive-discord-bot
 cp .env.example .env
-# Edit .env dan isi DISCORD_TOKEN serta LLM_API_KEY (default: Gemini Free Tier)
+# Edit .env: isi DISCORD_TOKEN, LLM_API_KEY, dan opsional WA_PHONE_NUMBER (628xxx)
 docker compose up -d --build
 ```
 
-## Contoh Penggunaan di Discord
-
-- **Ngobrol Proaktif (Tanpa Tag):** Cukup ngobrol seperti biasa di channel bersama teman atau lempar pertanyaan/opini — Yume akan ikut nimbrung otomatis saat relevan, dan diam total saat channel sepi.
-- **Atur Mode Proaktif:** `/proactive status`, `/proactive channel mute`, `/proactive channel allow`, `/proactive toggle false`
-- **Cek & Sync Skill:** `/skills list`, `/skills info pdf`, `/skills sync`
-- **Buat Dokumen Berdesain + Gambar:**
-  - `@Yume buatkan laporan PDF tentang energi surya dengan desain menarik, tema emerald, disertai gambar dan grafik`
-  - `@Yume buatkan presentasi 5 slide .pptx tentang microservices tema midnight lengkap dengan gambar dan kartu statistik`
-- **Musik & Moderasi:** `/play <judul/link>`, `@Yume buatkan text channel #riset-ai`
+Untuk menautkan nomor WhatsApp (cukup sekali, tersimpan permanen di volume `wa-auth`):
+```bash
+docker compose logs -f wa-bridge
+```
+Scan QR (atau masukkan 8-digit Pairing Code jika `WA_PHONE_NUMBER` diisi) lewat **WhatsApp → Perangkat Tertaut (Linked Devices)**.
