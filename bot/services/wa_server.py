@@ -21,6 +21,7 @@ from bot.services.llm import (
 )
 from bot.services.media import fetch_image, render_learning_card_png
 from bot.services.rag_memory import make_whatsapp_scope
+from bot.services.wa_formatter import markdown_to_whatsapp
 from bot.services.web_search import format_image_results, format_search_results
 
 if TYPE_CHECKING:
@@ -248,7 +249,7 @@ class WhatsAppBridgeServer:
 
         if not user_text:
             greeting = (
-                f"Hai! Aku {self.bot.settings.bot_name} ✨ Ada yang bisa aku bantu? "
+                f"Hai! Aku *{self.bot.settings.bot_name}* ✨ Ada yang bisa aku bantu? "
                 "Kamu bisa kirim dokumen apa pun (PDF/DOCX/XLSX/PPTX/CSV/gambar) untuk aku analisis, "
                 "minta ringkas chat grup hari ini / beberapa hari terakhir, belajar terstruktur (termasuk kartu Kanji), "
                 "atau bikinin file PDF/Word/PPT."
@@ -270,6 +271,12 @@ class WhatsAppBridgeServer:
                 logger.exception("Error saat menjalankan agent WhatsApp di %s", chat_name)
                 reply_text = format_user_friendly_llm_error(exc)
                 out_attachments = []
+
+        # Always normalize outgoing text & captions to clean native WhatsApp formatting
+        reply_text = markdown_to_whatsapp(reply_text)
+        for out_att in out_attachments:
+            if out_att.get("caption"):
+                out_att["caption"] = markdown_to_whatsapp(str(out_att["caption"]))
 
         if reply_text:
             await asyncio.to_thread(
@@ -338,10 +345,15 @@ class WhatsAppBridgeServer:
 
         transcript = self.bot.rag_memory.format_messages_transcript(msgs, max_chars=14000)
         focus_instruction = f" Fokuskan ringkasan pada: {focus}." if focus else ""
+        style_hint = (
+            "Format khusus chat WhatsApp: gunakan *tebal* (1 bintang), • untuk bullet, tanpa heading # dan tanpa tabel Markdown."
+            if output_format == "chat"
+            else "Format dalam Markdown terstruktur dengan heading #, ##, dan poin rapi."
+        )
         prompt = (
             f"Rangkum percakapan WhatsApp '{chat_name}' ({period_label}, {len(msgs)} pesan) secara objektif & terstruktur "
             "dengan bagian: Ringkasan Utama, Poin Diskusi, Keputusan/Kesimpulan, dan Action Items (jika ada). "
-            f"Jangan mengarang hal yang tidak ada di transkrip.{focus_instruction}\n\nTranskrip:\n{transcript}"
+            f"{style_hint} Jangan mengarang hal yang tidak ada di transkrip.{focus_instruction}\n\nTranskrip:\n{transcript}"
         )
         summary_msg = await self.bot.llm.complete(
             [
@@ -399,7 +411,6 @@ class WhatsAppBridgeServer:
         )
         recent_ids = {m.id for m in recent_rows}
 
-        # Exclude the very last row if it's the current user message we just saved
         history_rows = recent_rows[:-1] if recent_rows and not recent_rows[-1].is_bot else recent_rows
 
         rag_context = await asyncio.to_thread(
@@ -424,7 +435,6 @@ class WhatsAppBridgeServer:
             content = row.content if row.is_bot else f"[{row.author_name}]: {row.content}"
             messages.append({"role": role, "content": content})
 
-        # Compose current turn with quoted message & newly uploaded document/image context
         turn_parts = [f"[{sender_name}]: {user_text}"]
         if quoted_text:
             turn_parts.append(f"[Membalas pesan sebelumnya]: {quoted_text[:600]}")
