@@ -999,7 +999,7 @@ class LLMAgentClient:
         self.request_timeout_seconds = self.timeout_seconds
         self.max_retries_per_model = max(1, max_retries_per_model)
         self.retry_base_delay = max(0.0, retry_base_delay)
-        # max_retries=0 disables hidden SDK retries so fast failover switches to fallback immediately
+        # max_retries=0 disables hidden SDK retries so 503/429/timeout fails over immediately
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
@@ -1021,9 +1021,7 @@ class LLMAgentClient:
         for model_idx, model_name in enumerate(models_to_try):
             has_next_fallback = model_idx + 1 < len(models_to_try)
             attempts_for_model = 1 if has_next_fallback else self.max_retries_per_model
-            req_timeout = (
-                self.timeout_seconds if has_next_fallback else max(self.timeout_seconds * 2.0, 50.0)
-            )
+            req_timeout = self.timeout_seconds if has_next_fallback else max(self.timeout_seconds * 2.0, 50.0)
 
             kwargs: dict[str, Any] = {
                 "model": model_name,

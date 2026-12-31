@@ -120,17 +120,15 @@ def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         settings.validate_runtime()
 
 
+def test_llm_client_accepts_both_timeout_keyword_names() -> None:
+    c1 = LLMAgentClient(api_key="k", base_url="https://example.com", model="m", timeout_seconds=18.0)
+    c2 = LLMAgentClient(api_key="k", base_url="https://example.com", model="m", request_timeout_seconds=22.0)
+    assert c1.timeout_seconds == 18.0
+    assert c2.timeout_seconds == 22.0
+
+
 @pytest.mark.asyncio
 async def test_llm_client_fast_failover_on_503_and_timeout() -> None:
-    # Verify both timeout_seconds and legacy request_timeout_seconds kwargs work
-    client_alias = LLMAgentClient(
-        api_key="test-key",
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        model="gemini-helium",
-        request_timeout_seconds=18.0,
-    )
-    assert client_alias.timeout_seconds == 18.0
-
     client = LLMAgentClient(
         api_key="test-key",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",

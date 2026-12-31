@@ -109,9 +109,14 @@ class ProactiveBot(commands.Bot):
             music_cog.start_lavalink_background()  # type: ignore[attr-defined]
 
     async def close(self) -> None:
+        # Flush exact music playback positions & queues BEFORE Discord disconnects voice clients
         music_cog = self.get_cog("MusicCog")
-        if music_cog is not None and hasattr(music_cog, "prepare_shutdown"):
-            music_cog.prepare_shutdown()  # type: ignore[attr-defined]
+        if music_cog is not None:
+            try:
+                music_cog.prepare_shutdown_snapshot()  # type: ignore[attr-defined]
+            except Exception as exc:
+                logger.warning("Gagal menyimpan snapshot musik saat shutdown: %s", exc)
+
         if self.wa_server is not None:
             await self.wa_server.stop()
         self.rag_memory.close()
@@ -140,6 +145,10 @@ class ProactiveBot(commands.Bot):
             self._guild_cleanup_done = True
             for guild in self.guilds:
                 await self._clear_guild_command_duplicates(guild)
+
+        music_cog = self.get_cog("MusicCog")
+        if music_cog is not None:
+            music_cog.schedule_restore_playback()  # type: ignore[attr-defined]
 
 
 def main() -> None:
