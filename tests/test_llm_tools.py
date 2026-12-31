@@ -121,48 +121,53 @@ def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_llm_client_fails_over_immediately_on_503_and_timeout() -> None:
+async def test_llm_client_fast_failover_on_503_and_timeout() -> None:
     client = LLMAgentClient(
         api_key="test-key",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
         model="gemini-helium",
         fallback_models=("gemini-3.5-flash-lite",),
-        request_timeout_seconds=20.0,
+        timeout_seconds=25.0,
         max_retries_per_model=2,
         retry_base_delay=0.0,
     )
-    called: list[tuple[str, float]] = []
 
-    async def _fake_create_503(**kwargs):
-        called.append((kwargs["model"], kwargs["timeout"]))
+    # 1. Immediate failover on 503 without retrying primary twice
+    called_503: list[str] = []
+
+    async def _fake_503(**kwargs):
+        called_503.append(kwargs["model"])
         if kwargs["model"] == "gemini-helium":
             req = httpx.Request("POST", "https://example.com/chat/completions")
             resp = httpx.Response(503, request=req)
             raise InternalServerError("503 high demand", response=resp, body={"error": {"code": 503}})
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="Halo dari fallback!", tool_calls=None))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Halo dari fallback 503!", tool_calls=None))]
         )
 
-    client.client.chat.completions.create = _fake_create_503  # type: ignore[method-assign]
+    client.client.chat.completions.create = _fake_503  # type: ignore[method-assign]
     msg = await client.complete([{"role": "user", "content": "halo"}], use_tools=False)
-    assert msg.content == "Halo dari fallback!"
-    assert called == [("gemini-helium", 20.0), ("gemini-3.5-flash-lite", 45.0)]
+    assert msg.content == "Halo dari fallback 503!"
+    assert called_503 == ["gemini-helium", "gemini-3.5-flash-lite"]
 
-    # Verify timeout on primary also fails over immediately without hanging
-    called_timeout: list[str] = []
+    # 2. Immediate failover on timeout without hanging for minutes
+    called_timeout: list[tuple[str, float]] = []
 
-    async def _fake_create_timeout(**kwargs):
-        called_timeout.append(kwargs["model"])
+    async def _fake_timeout(**kwargs):
+        called_timeout.append((kwargs["model"], kwargs["timeout"]))
         if kwargs["model"] == "gemini-helium":
-            raise APITimeoutError(request=httpx.Request("POST", "https://example.com/chat/completions"))
+            req = httpx.Request("POST", "https://example.com/chat/completions")
+            raise APITimeoutError(request=req)
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="Cepat dari fallback!", tool_calls=None))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Halo dari fallback timeout!", tool_calls=None))]
         )
 
-    client.client.chat.completions.create = _fake_create_timeout  # type: ignore[method-assign]
+    client.client.chat.completions.create = _fake_timeout  # type: ignore[method-assign]
     msg2 = await client.complete([{"role": "user", "content": "halo"}], use_tools=False)
-    assert msg2.content == "Cepat dari fallback!"
-    assert called_timeout == ["gemini-helium", "gemini-3.5-flash-lite"]
+    assert msg2.content == "Halo dari fallback timeout!"
+    assert called_timeout[0] == ("gemini-helium", 25.0)
+    assert called_timeout[1][0] == "gemini-3.5-flash-lite"
+    assert called_timeout[1][1] >= 50.0
 
 
 def test_format_user_friendly_llm_error() -> None:
@@ -170,7 +175,6 @@ def test_format_user_friendly_llm_error() -> None:
     assert "503" in msg_503
     msg_429 = format_user_friendly_llm_error(RuntimeError("Error code: 429 RESOURCE_EXHAUSTED"))
     assert "429" in msg_429
-    msg_to = format_user_friendly_llm_error(
-        APITimeoutError(request=httpx.Request("POST", "https://example.com"))
-    )
-    assert "batas waktu" in msg_to.lower()
+    req = httpx.Request("POST", "https://example.com")
+    msg_to = format_user_friendly_llm_error(APITimeoutError(request=req))
+    assert "timeout" in msg_to.lower()

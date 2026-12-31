@@ -47,7 +47,7 @@ class ProactiveBot(commands.Bot):
             model=settings.llm_model,
             fallback_models=settings.llm_fallback_models,
             reasoning_effort=settings.llm_reasoning_effort,
-            request_timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=settings.llm_timeout_seconds,
         )
         self.web_search = WebSearchService(
             tavily_api_key=settings.tavily_api_key,
