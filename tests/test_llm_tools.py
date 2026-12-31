@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 import httpx
 import pytest
-from openai import InternalServerError
+from openai import APITimeoutError, InternalServerError
 
 from bot.config import Settings
 from bot.services.llm import (
@@ -112,26 +112,29 @@ def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DISCORD_TOKEN", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     settings = Settings.from_env(load_file=False)
+    assert settings.llm_model == "gemini-helium"
     assert settings.llm_fallback_models == ("gemini-3.5-flash-lite",)
+    assert settings.llm_timeout_seconds == 25.0
     assert settings.wa_enabled is True
     with pytest.raises(RuntimeError):
         settings.validate_runtime()
 
 
 @pytest.mark.asyncio
-async def test_llm_client_falls_back_on_503() -> None:
+async def test_llm_client_fails_over_immediately_on_503_and_timeout() -> None:
     client = LLMAgentClient(
         api_key="test-key",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
         model="gemini-helium",
         fallback_models=("gemini-3.5-flash-lite",),
-        max_retries_per_model=1,
+        request_timeout_seconds=20.0,
+        max_retries_per_model=2,
         retry_base_delay=0.0,
     )
-    called_models: list[str] = []
+    called: list[tuple[str, float]] = []
 
-    async def _fake_create(**kwargs):
-        called_models.append(kwargs["model"])
+    async def _fake_create_503(**kwargs):
+        called.append((kwargs["model"], kwargs["timeout"]))
         if kwargs["model"] == "gemini-helium":
             req = httpx.Request("POST", "https://example.com/chat/completions")
             resp = httpx.Response(503, request=req)
@@ -140,10 +143,26 @@ async def test_llm_client_falls_back_on_503() -> None:
             choices=[SimpleNamespace(message=SimpleNamespace(content="Halo dari fallback!", tool_calls=None))]
         )
 
-    client.client.chat.completions.create = _fake_create  # type: ignore[method-assign]
+    client.client.chat.completions.create = _fake_create_503  # type: ignore[method-assign]
     msg = await client.complete([{"role": "user", "content": "halo"}], use_tools=False)
     assert msg.content == "Halo dari fallback!"
-    assert called_models == ["gemini-helium", "gemini-3.5-flash-lite"]
+    assert called == [("gemini-helium", 20.0), ("gemini-3.5-flash-lite", 45.0)]
+
+    # Verify timeout on primary also fails over immediately without hanging
+    called_timeout: list[str] = []
+
+    async def _fake_create_timeout(**kwargs):
+        called_timeout.append(kwargs["model"])
+        if kwargs["model"] == "gemini-helium":
+            raise APITimeoutError(request=httpx.Request("POST", "https://example.com/chat/completions"))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Cepat dari fallback!", tool_calls=None))]
+        )
+
+    client.client.chat.completions.create = _fake_create_timeout  # type: ignore[method-assign]
+    msg2 = await client.complete([{"role": "user", "content": "halo"}], use_tools=False)
+    assert msg2.content == "Cepat dari fallback!"
+    assert called_timeout == ["gemini-helium", "gemini-3.5-flash-lite"]
 
 
 def test_format_user_friendly_llm_error() -> None:
@@ -151,3 +170,7 @@ def test_format_user_friendly_llm_error() -> None:
     assert "503" in msg_503
     msg_429 = format_user_friendly_llm_error(RuntimeError("Error code: 429 RESOURCE_EXHAUSTED"))
     assert "429" in msg_429
+    msg_to = format_user_friendly_llm_error(
+        APITimeoutError(request=httpx.Request("POST", "https://example.com"))
+    )
+    assert "batas waktu" in msg_to.lower()

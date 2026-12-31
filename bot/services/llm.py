@@ -823,7 +823,6 @@ def _build_whatsapp_tools() -> list[dict[str, Any]]:
             continue
         cloned = copy.deepcopy(tool)
         props = cloned["function"]["parameters"].get("properties", {})
-        # WhatsApp MUST NEVER have any cross-chat/cross-group parameter
         if "channel" in props:
             del props["channel"]
         if fn_name == "search_chat_memory":
@@ -920,9 +919,14 @@ def split_discord_message(text: str, limit: int = 1950) -> list[str]:
 
 
 def format_user_friendly_llm_error(exc: Exception) -> str:
-    """Turn raw OpenAI/Gemini HTTP 503/429 exceptions into concise Indonesian replies."""
+    """Turn raw OpenAI/Gemini HTTP 503/429/timeout exceptions into concise Indonesian replies."""
     status = getattr(exc, "status_code", None)
     text = str(exc)
+    if isinstance(exc, APITimeoutError) or "timed out" in text.lower():
+        return (
+            "Respons server AI lagi lambat banget sampai melewati batas waktu tunggu. "
+            "Coba kirim ulang sebentar lagi ya!"
+        )
     if status == 503 or "503" in text or "UNAVAILABLE" in text:
         return (
             "Server AI (Gemini) lagi padat banget / overload sementara (`503 UNAVAILABLE`). "
@@ -976,15 +980,18 @@ class LLMAgentClient:
         model: str,
         reasoning_effort: str = "",
         fallback_models: tuple[str, ...] = (),
+        request_timeout_seconds: float = 25.0,
         max_retries_per_model: int = 2,
         retry_base_delay: float = 1.5,
     ) -> None:
         self.model = model
         self.reasoning_effort = reasoning_effort.strip().lower()
         self.fallback_models = tuple(m.strip() for m in fallback_models if m.strip() and m.strip() != model)
+        self.request_timeout_seconds = max(8.0, float(request_timeout_seconds))
         self.max_retries_per_model = max(1, max_retries_per_model)
         self.retry_base_delay = max(0.0, retry_base_delay)
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=1)
+        # Disable hidden SDK retries so 503/429/timeout immediately fails over to the fallback model
+        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
 
     async def complete(
         self,
@@ -998,10 +1005,20 @@ class LLMAgentClient:
         active_tools = tools if tools is not None else AGENT_TOOLS
 
         for model_idx, model_name in enumerate(models_to_try):
+            has_next_fallback = model_idx + 1 < len(models_to_try)
+            # Fail over fast from primary when a fallback model is available; give last model full retries + longer timeout
+            attempts_for_model = 1 if has_next_fallback else self.max_retries_per_model
+            timeout_for_model = (
+                self.request_timeout_seconds
+                if has_next_fallback
+                else max(self.request_timeout_seconds, 45.0)
+            )
+
             kwargs: dict[str, Any] = {
                 "model": model_name,
                 "messages": messages,
                 "temperature": 0.4,
+                "timeout": timeout_for_model,
             }
             if model_idx == 0 and self.reasoning_effort in {"minimal", "low", "medium", "high", "xhigh"}:
                 kwargs["reasoning_effort"] = self.reasoning_effort
@@ -1009,7 +1026,7 @@ class LLMAgentClient:
                 kwargs["tools"] = active_tools
                 kwargs["tool_choice"] = "auto"
 
-            for attempt in range(self.max_retries_per_model):
+            for attempt in range(attempts_for_model):
                 try:
                     response = await self.client.chat.completions.create(**kwargs)
                     if model_idx > 0:
@@ -1032,15 +1049,26 @@ class LLMAgentClient:
                         raise
 
                     last_error = exc
+                    reason_label = f"timeout>{timeout_for_model:.0f}s" if isinstance(exc, APITimeoutError) else f"status={status}"
+                    if has_next_fallback:
+                        logger.warning(
+                            "LLM %s gagal (%s), langsung beralih ke fallback '%s': %s",
+                            model_name,
+                            reason_label,
+                            models_to_try[model_idx + 1],
+                            str(exc)[:180],
+                        )
+                        break
+
                     logger.warning(
-                        "LLM %s gagal (percobaan %d/%d, status=%s): %s",
+                        "LLM %s gagal (percobaan %d/%d, %s): %s",
                         model_name,
                         attempt + 1,
-                        self.max_retries_per_model,
-                        status,
+                        attempts_for_model,
+                        reason_label,
                         str(exc)[:220],
                     )
-                    if is_transient and attempt + 1 < self.max_retries_per_model:
+                    if is_transient and attempt + 1 < attempts_for_model:
                         if self.retry_base_delay > 0:
                             await asyncio.sleep(self.retry_base_delay * (attempt + 1))
                         continue

@@ -73,6 +73,7 @@ class Settings:
     llm_model: str = "gemini-helium"
     llm_fallback_models: tuple[str, ...] = DEFAULT_GEMINI_FALLBACK_MODELS
     llm_reasoning_effort: str = ""
+    llm_timeout_seconds: float = 25.0
     skill_repos: tuple[str, ...] = DEFAULT_SKILL_REPOS
     skills_cache_dir: str = "data/skills"
     skills_local_dir: str = "skills"
@@ -125,6 +126,7 @@ class Settings:
             llm_model=os.getenv("LLM_MODEL", "gemini-helium").strip(),
             llm_fallback_models=_parse_str_tuple(os.getenv("LLM_FALLBACK_MODELS"), default_fallbacks),
             llm_reasoning_effort=os.getenv("LLM_REASONING_EFFORT", "").strip().lower(),
+            llm_timeout_seconds=max(8.0, min(120.0, _parse_float(os.getenv("LLM_TIMEOUT_SECONDS"), 25.0))),
             skill_repos=_parse_str_tuple(os.getenv("SKILL_REPOS"), DEFAULT_SKILL_REPOS),
             skills_cache_dir=os.getenv("SKILLS_CACHE_DIR", "data/skills").strip() or "data/skills",
             skills_local_dir=os.getenv("SKILLS_LOCAL_DIR", "skills").strip() or "skills",

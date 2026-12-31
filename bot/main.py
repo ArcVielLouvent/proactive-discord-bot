@@ -47,6 +47,7 @@ class ProactiveBot(commands.Bot):
             model=settings.llm_model,
             fallback_models=settings.llm_fallback_models,
             reasoning_effort=settings.llm_reasoning_effort,
+            request_timeout_seconds=settings.llm_timeout_seconds,
         )
         self.web_search = WebSearchService(
             tavily_api_key=settings.tavily_api_key,
@@ -121,13 +122,14 @@ class ProactiveBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
         if self.user:
             logger.info(
-                "%s aktif sebagai %s (ID: %s) di %d server (LLM: %s, fallback: %s, RAG: %s, WA Bridge: %s)",
+                "%s aktif sebagai %s (ID: %s) di %d server (LLM: %s, fallback: %s, timeout: %.0fs, RAG: %s, WA Bridge: %s)",
                 self.settings.bot_name,
                 self.user,
                 self.user.id,
                 len(self.guilds),
                 self.settings.llm_model,
                 ", ".join(self.settings.llm_fallback_models) or "-",
+                self.settings.llm_timeout_seconds,
                 self.settings.rag_db_path,
                 "ON" if self.wa_server else "OFF",
             )
