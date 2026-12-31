@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from collections import defaultdict, deque
 from typing import Any
@@ -38,14 +39,19 @@ SYSTEM_PROMPT = (
     "dengan bahasa pengguna dengan gaya feminin yang hangat dan natural).\n"
     "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
     "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
-    "- Saat menolak aksi karena izin kurang atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
-    "Aturan Sistem RAG Anti-Halusinasi, Analisis Dokumen, Skill, Pembelajaran, Gambar Web & Server (WAJIB DIPATUHI):\n"
-    "1. RAG & ANTI-HALUSINASI (SANGAT PENTING):\n"
-    "   - Memori setiap channel Discord dan setiap chat/grup WhatsApp TERISOLASI SEPENUHNYA.\n"
+    "- Saat menolak aksi karena izin kurang, privasi, atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
+    "Aturan Sistem RAG, Privasi Lintas Ruang, Analisis Dokumen, Skill, Pembelajaran, Gambar Web & Server (WAJIB DIPATUHI):\n"
+    "1. ISOLASI PRIVASI & RAG ANTI-HALUSINASI (MUTLAK):\n"
+    "   - Memori antar platform (Discord <-> WhatsApp) TERISOLASI 100% dan tidak boleh saling mengakses.\n"
+    "   - Di **Discord**: Memori antar server dan DM TERISOLASI 100% (Server A tidak akan pernah bisa membaca "
+    "Server B atau DM). Antar channel di server yang sama juga terisolasi secara default; HANYA jika user secara "
+    "eksplisit menyebut nama/mention channel lain di server yang sama (mis. 'cek info di #jadwal'), kamu boleh mengisi "
+    "parameter `channel` pada `search_chat_memory`, `search_documents`, `list_documents`, atau `summarize_channel_history` "
+    "(sistem akan otomatis memverifikasi satu server + izin baca user di channel target).\n"
+    "   - Di **WhatsApp**: Setiap grup WA dan DM WA TERISOLASI 100% SECARA TOTAL (TIDAK ADA akses lintas grup/chat). "
+    "Jika ada yang meminta membaca isi grup WA lain, chat orang lain, atau channel Discord dari WA, TOLAK dengan sopan "
+    "karena demi privasi.\n"
     "   - JANGAN pernah mengarang riwayat percakapan atau isi dokumen yang tidak ada di konteks.\n"
-    "   - Jika user menanyakan obrolan lama/sebelumnya di chat ini, gunakan `search_chat_memory` atau "
-    "`summarize_channel_history` (mendukung `timeframe='today'` untuk hari ini, `'days'` untuk N hari terakhir, atau `'recent'`).\n"
-    "   - Jika user menanyakan isi dokumen yang pernah dikirim di chat ini, gunakan `search_documents` atau `list_documents`.\n"
     "2. BACA & ANALISIS DOKUMEN/GAMBAR APAPUN:\n"
     "   - Saat user melampirkan dokumen (PDF, DOCX, XLSX, PPTX, CSV, HTML, JSON, ZIP, kode, teks) atau gambar/foto/screenshot, "
     "berikan analisis menyeluruh, akurat, dan terstruktur (ringkasan eksekutif, temuan/angka kunci, insight, serta catatan/anomali). "
@@ -74,11 +80,15 @@ SYSTEM_PROMPT = (
 )
 
 _WHATSAPP_PLATFORM_NOTE = (
-    "## KONTEKS PLATFORM: WHATSAPP\n"
+    "## KONTEKS PLATFORM: WHATSAPP (PRIVASI TERISOLASI TOTAL)\n"
     "- Saat ini kamu sedang membalas di **WhatsApp** (bukan Discord).\n"
-    "- Gunakan format teks yang rapi untuk WhatsApp (*tebal* / bullet sederhana; hindari markdown tabel lebar atau menyebut slash command Discord seperti `/play` atau `/skills`).\n"
-    "- Kamu tetap bisa membaca & menganalisis dokumen/gambar, meringkas chat grup hari ini / beberapa hari terakhir, "
-    "mencari memori obrolan via RAG, mengajar terstruktur + mengirim gambar kartu Kanji, mencari gambar web/Fandom, "
+    "- **ATURAN PRIVASI WA MUTLAK:** Chat/grup WhatsApp ini terisolasi 100%. Kamu HANYA bisa melihat riwayat dan dokumen "
+    "dari chat/grup WA ini saja. Kamu TIDAK BISA dan DILARANG membaca atau membocorkan chat dari grup WA lain, DM lain, "
+    "maupun server Discord mana pun. Jika diminta, tolak dengan sopan.\n"
+    "- Gunakan format teks yang rapi untuk WhatsApp (*tebal* / bullet sederhana; hindari markdown tabel lebar atau menyebut "
+    "slash command Discord seperti `/play` atau `/skills`).\n"
+    "- Kamu tetap bisa membaca & menganalisis dokumen/gambar, meringkas chat grup ini (hari ini / beberapa hari terakhir), "
+    "mencari memori obrolan grup ini via RAG, mengajar terstruktur + mengirim kartu Kanji, mencari gambar web/Fandom, "
     "serta membuat dan mengirim file `.pdf`, `.docx`, `.xlsx`, `.pptx` langsung ke WhatsApp."
 )
 
@@ -172,15 +182,23 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "search_chat_memory",
             "description": (
-                "Mencari pesan atau diskusi masa lalu secara akurat di dalam channel/chat/grup INI saja "
-                "menggunakan RAG SQLite FTS5 (tidak pernah mencampur memori dari chat lain)."
+                "Mencari pesan atau diskusi masa lalu secara akurat menggunakan RAG SQLite FTS5. "
+                "Default hanya mencari di channel/chat saat ini; di Discord boleh isi `channel` HANYA jika "
+                "user secara eksplisit menyebut channel lain di server yang sama (dengan cek izin baca user)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Kata kunci topik, nama orang, atau istilah yang dicari di riwayat chat ini.",
+                        "description": "Kata kunci topik, nama orang, atau istilah yang dicari di riwayat chat.",
+                    },
+                    "channel": {
+                        "type": "string",
+                        "description": (
+                            "Opsional (KHUSUS Discord dalam server yang sama): nama atau mention channel target "
+                            "(mis. '#pengumuman' atau '<#id>') jika user secara eksplisit meminta informasi dari channel lain."
+                        ),
                     },
                     "days": {
                         "type": "integer",
@@ -202,7 +220,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "search_documents",
             "description": (
                 "Mencari dan membaca potongan isi dari dokumen (PDF, DOCX, XLSX, PPTX, CSV, TXT, kode, ZIP) "
-                "yang pernah dikirim di channel/chat/grup INI untuk analisis mendalam."
+                "yang pernah dikirim di channel/chat ini (atau channel lain di server Discord yang sama jika disebut eksplisit)."
             ),
             "parameters": {
                 "type": "object",
@@ -214,6 +232,13 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "filename": {
                         "type": "string",
                         "description": "Opsional: nama file spesifik (atau sebagian namanya) untuk mempersempit pencarian.",
+                    },
+                    "channel": {
+                        "type": "string",
+                        "description": (
+                            "Opsional (KHUSUS Discord dalam server yang sama): nama/mention channel target "
+                            "jika user secara eksplisit meminta membaca dokumen dari channel lain di server ini."
+                        ),
                     },
                     "limit": {
                         "type": "integer",
@@ -229,8 +254,23 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_documents",
-            "description": "Menampilkan daftar seluruh dokumen yang pernah diunggah dan terindeks RAG di chat/channel INI.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "description": (
+                "Menampilkan daftar seluruh dokumen yang pernah diunggah dan terindeks RAG di chat/channel ini "
+                "(atau channel lain di server Discord yang sama jika disebut eksplisit)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel": {
+                        "type": "string",
+                        "description": (
+                            "Opsional (KHUSUS Discord dalam server yang sama): nama/mention channel target "
+                            "jika user secara eksplisit menanyakan daftar dokumen di channel lain."
+                        ),
+                    },
+                },
+                "required": [],
+            },
         },
     },
     {
@@ -532,13 +572,20 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "summarize_channel_history",
             "description": (
-                "Merangkum riwayat percakapan di channel/grup/chat INI berdasarkan jumlah pesan terakhir, "
-                "hari ini (`timeframe='today'`), atau beberapa hari terakhir (`timeframe='days'`), "
-                "dan opsional mengekspornya ke file .md/.pdf/.docx/.txt."
+                "Merangkum riwayat percakapan di channel/grup/chat saat ini (atau channel lain di server Discord yang sama "
+                "jika disebut eksplisit oleh user) berdasarkan jumlah pesan terakhir, hari ini (`timeframe='today'`), "
+                "atau beberapa hari terakhir (`timeframe='days'`), dan opsional mengekspornya ke file .md/.pdf/.docx/.txt."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "channel": {
+                        "type": "string",
+                        "description": (
+                            "Opsional (KHUSUS Discord dalam server yang sama): nama/mention channel target "
+                            "jika user secara eksplisit meminta merangkum channel lain di server ini."
+                        ),
+                    },
                     "timeframe": {
                         "type": "string",
                         "enum": ["recent", "today", "days"],
@@ -766,9 +813,42 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-WHATSAPP_TOOLS: list[dict[str, Any]] = [
-    tool for tool in AGENT_TOOLS if tool["function"]["name"] not in _DISCORD_ONLY_TOOL_NAMES
-]
+
+def _build_whatsapp_tools() -> list[dict[str, Any]]:
+    """Build strictly-isolated WhatsApp tools: removes Discord-only tools AND strips any cross-channel parameter."""
+    wa_list: list[dict[str, Any]] = []
+    for tool in AGENT_TOOLS:
+        fn_name = tool["function"]["name"]
+        if fn_name in _DISCORD_ONLY_TOOL_NAMES:
+            continue
+        cloned = copy.deepcopy(tool)
+        props = cloned["function"]["parameters"].get("properties", {})
+        # WhatsApp MUST NEVER have any cross-chat/cross-group parameter
+        if "channel" in props:
+            del props["channel"]
+        if fn_name == "search_chat_memory":
+            cloned["function"]["description"] = (
+                "Mencari pesan atau diskusi masa lalu secara akurat HANYA di dalam chat/grup WhatsApp INI saja "
+                "(terisolasi 100%, tidak pernah mengakses chat/grup lain)."
+            )
+        elif fn_name == "search_documents":
+            cloned["function"]["description"] = (
+                "Mencari dan membaca potongan isi dari dokumen yang pernah dikirim HANYA di dalam chat/grup WhatsApp INI saja."
+            )
+        elif fn_name == "list_documents":
+            cloned["function"]["description"] = (
+                "Menampilkan daftar dokumen yang pernah diunggah HANYA di dalam chat/grup WhatsApp INI saja."
+            )
+        elif fn_name == "summarize_channel_history":
+            cloned["function"]["description"] = (
+                "Merangkum riwayat percakapan HANYA di dalam chat/grup WhatsApp INI berdasarkan pesan terakhir, "
+                "hari ini (`timeframe='today'`), atau N hari terakhir (`timeframe='days'`), ke chat atau file."
+            )
+        wa_list.append(cloned)
+    return wa_list
+
+
+WHATSAPP_TOOLS: list[dict[str, Any]] = _build_whatsapp_tools()
 
 
 def _extract_extra_content(obj: Any) -> Any:

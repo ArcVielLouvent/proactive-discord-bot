@@ -105,6 +105,16 @@ def make_whatsapp_scope(chat_jid: str) -> str:
     return f"wa:{cleaned}"
 
 
+def platform_for_scope(scope_id: str) -> str:
+    """Derive strict platform boundary directly from scope_id prefix."""
+    cleaned = (scope_id or "").strip().lower()
+    if cleaned.startswith("discord:"):
+        return "discord"
+    if cleaned.startswith("wa:"):
+        return "whatsapp"
+    raise ValueError(f"Format scope_id tidak valid (harus diawali 'discord:' atau 'wa:'): {scope_id!r}")
+
+
 def _build_fts_query(raw_query: str, *, max_terms: int = 8) -> str:
     """Safely convert arbitrary user text into an FTS5 OR query without syntax errors."""
     tokens = _TOKEN_RE.findall((raw_query or "").lower())
@@ -140,10 +150,15 @@ def _format_local_ts(ts: float, tz_offset_hours: int = 7) -> str:
 
 
 class RAGMemoryStore:
-    """Lightweight, strictly-scoped SQLite + FTS5 (BM25) RAG store for Discord & WhatsApp messages and documents.
+    """Lightweight, strictly-isolated SQLite + FTS5 (BM25) RAG store for Discord & WhatsApp.
 
-    Strict isolation by `scope_id` guarantees memories from WhatsApp groups/DMs and Discord channels
-    never bleed into each other, preventing cross-chat hallucination even under heavy concurrent usage.
+    Privacy guarantees enforced at the DB query layer:
+    - Every query requires BOTH `platform` (derived from scope prefix) and exact `scope_id`.
+    - Cross-platform (Discord <-> WhatsApp) leakage is impossible.
+    - WhatsApp chats/groups (`wa:{jid}`) are strictly sealed per chat JID.
+    - Discord servers (`discord:{guild_id}:{channel_id}`) and DMs (`discord:dm:{channel_id}`)
+      are strictly sealed per server/channel; cross-channel reads within the SAME Discord server
+      are only possible when explicitly authorized by caller-side RBAC checks.
     """
 
     def __init__(
@@ -294,6 +309,12 @@ class RAGMemoryStore:
         if not cleaned or not scope_id:
             return None
 
+        expected_platform = platform_for_scope(scope_id)
+        if platform.strip().lower() != expected_platform:
+            raise ValueError(
+                f"Platform mismatch: scope_id '{scope_id}' milik '{expected_platform}', bukan '{platform}'."
+            )
+
         ts = time.time() if timestamp is None else float(timestamp)
         with self._lock:
             self._maybe_prune(time.time())
@@ -305,7 +326,7 @@ class RAGMemoryStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        platform,
+                        expected_platform,
                         scope_id,
                         (channel_name or "")[:120],
                         (author_name or "User")[:100],
@@ -323,17 +344,18 @@ class RAGMemoryStore:
                 return None
 
     def get_recent_messages(self, scope_id: str, *, limit: int = 12) -> list[StoredMessage]:
+        platform = platform_for_scope(scope_id)
         clamped = max(1, min(100, limit))
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at, external_id
                 FROM messages
-                WHERE scope_id = ?
+                WHERE platform = ? AND scope_id = ?
                 ORDER BY created_at DESC, id DESC
                 LIMIT ?
                 """,
-                (scope_id, clamped),
+                (platform, scope_id, clamped),
             ).fetchall()
 
         return [
@@ -362,7 +384,8 @@ class RAGMemoryStore:
         limit: int = 200,
         now: float | None = None,
     ) -> list[StoredMessage]:
-        """Deterministically fetch messages from today (local TZ) or last N days/hours within ONE scope."""
+        """Deterministically fetch messages from today (local TZ) or last N days/hours within ONE strict scope."""
+        platform = platform_for_scope(scope_id)
         clamped = max(1, min(500, limit))
         current = time.time() if now is None else float(now)
 
@@ -383,11 +406,11 @@ class RAGMemoryStore:
                 """
                 SELECT id, platform, scope_id, channel_name, author_name, author_id, is_bot, content, created_at, external_id
                 FROM messages
-                WHERE scope_id = ? AND created_at >= ?
+                WHERE platform = ? AND scope_id = ? AND created_at >= ?
                 ORDER BY created_at DESC, id DESC
                 LIMIT ?
                 """,
-                (scope_id, since_ts, clamped),
+                (platform, scope_id, since_ts, clamped),
             ).fetchall()
 
         return [
@@ -416,7 +439,8 @@ class RAGMemoryStore:
         exclude_ids: set[int] | None = None,
         now: float | None = None,
     ) -> list[StoredMessage]:
-        """Search past messages strictly inside `scope_id` using SQLite FTS5 BM25 + recency."""
+        """Search past messages strictly inside `scope_id` and its `platform` using SQLite FTS5 BM25."""
+        platform = platform_for_scope(scope_id)
         fts_query = _build_fts_query(query)
         if not fts_query:
             return []
@@ -436,12 +460,13 @@ class RAGMemoryStore:
                     FROM messages_fts
                     JOIN messages m ON m.id = messages_fts.rowid
                     WHERE messages_fts MATCH ?
+                      AND m.platform = ?
                       AND m.scope_id = ?
                       AND m.created_at >= ?
                     ORDER BY rank ASC, m.created_at DESC
                     LIMIT ?
                     """,
-                    (fts_query, scope_id, since_ts, clamped + len(skip) + 4),
+                    (fts_query, platform, scope_id, since_ts, clamped + len(skip) + 4),
                 ).fetchall()
             except sqlite3.Error as exc:
                 logger.warning("FTS5 search_messages gagal untuk '%s': %s", fts_query, exc)
@@ -484,12 +509,18 @@ class RAGMemoryStore:
         char_count: int = 0,
         timestamp: float | None = None,
     ) -> int:
-        """Index a parsed document and its chunks strictly under `scope_id` (replaces duplicate filename in same scope)."""
+        """Index a parsed document strictly under `platform` + `scope_id`."""
+        expected_platform = platform_for_scope(scope_id)
+        if platform.strip().lower() != expected_platform:
+            raise ValueError(
+                f"Platform mismatch: scope_id '{scope_id}' milik '{expected_platform}', bukan '{platform}'."
+            )
+
         ts = time.time() if timestamp is None else float(timestamp)
         with self._lock:
             self._conn.execute(
-                "DELETE FROM documents WHERE scope_id = ? AND lower(filename) = lower(?)",
-                (scope_id, filename),
+                "DELETE FROM documents WHERE platform = ? AND scope_id = ? AND lower(filename) = lower(?)",
+                (expected_platform, scope_id, filename),
             )
             cur = self._conn.execute(
                 """
@@ -498,7 +529,7 @@ class RAGMemoryStore:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    platform,
+                    expected_platform,
                     scope_id,
                     filename[:160],
                     file_type[:20],
@@ -526,6 +557,7 @@ class RAGMemoryStore:
             return doc_id
 
     def list_documents(self, scope_id: str, *, limit: int = 15) -> list[StoredDocument]:
+        platform = platform_for_scope(scope_id)
         clamped = max(1, min(50, limit))
         with self._lock:
             rows = self._conn.execute(
@@ -533,11 +565,11 @@ class RAGMemoryStore:
                 SELECT id, platform, scope_id, filename, file_type, uploaded_by,
                        page_count, char_count, chunk_count, summary, created_at
                 FROM documents
-                WHERE scope_id = ?
+                WHERE platform = ? AND scope_id = ?
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (scope_id, clamped),
+                (platform, scope_id, clamped),
             ).fetchall()
 
         return [
@@ -558,17 +590,20 @@ class RAGMemoryStore:
         ]
 
     def get_document_chunks(self, scope_id: str, filename: str, *, limit: int = 8) -> list[RetrievedChunk]:
+        platform = platform_for_scope(scope_id)
         clamped = max(1, min(25, limit))
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT filename, section_label, chunk_index, content
-                FROM document_chunks
-                WHERE scope_id = ? AND lower(filename) LIKE lower(?)
-                ORDER BY chunk_index ASC
+                SELECT c.filename, c.section_label, c.chunk_index, c.content
+                FROM document_chunks c
+                JOIN documents d ON d.id = c.doc_id
+                WHERE d.platform = ? AND d.scope_id = ? AND c.scope_id = ?
+                  AND lower(c.filename) LIKE lower(?)
+                ORDER BY c.chunk_index ASC
                 LIMIT ?
                 """,
-                (scope_id, f"%{filename.strip()}%", clamped),
+                (platform, scope_id, scope_id, f"%{filename.strip()}%", clamped),
             ).fetchall()
         return [
             RetrievedChunk(
@@ -589,7 +624,8 @@ class RAGMemoryStore:
         filename: str = "",
         limit: int = 5,
     ) -> list[RetrievedChunk]:
-        """Search indexed document chunks strictly inside `scope_id` using FTS5 BM25."""
+        """Search indexed document chunks strictly inside `platform` + `scope_id` using FTS5 BM25."""
+        platform = platform_for_scope(scope_id)
         fts_query = _build_fts_query(query)
         clamped = max(1, min(15, limit))
 
@@ -607,13 +643,16 @@ class RAGMemoryStore:
                                bm25(document_chunks_fts) AS rank
                         FROM document_chunks_fts
                         JOIN document_chunks c ON c.id = document_chunks_fts.rowid
+                        JOIN documents d ON d.id = c.doc_id
                         WHERE document_chunks_fts MATCH ?
+                          AND d.platform = ?
+                          AND d.scope_id = ?
                           AND c.scope_id = ?
                           AND lower(c.filename) LIKE lower(?)
                         ORDER BY rank ASC, c.chunk_index ASC
                         LIMIT ?
                         """,
-                        (fts_query, scope_id, f"%{filename.strip()}%", clamped),
+                        (fts_query, platform, scope_id, scope_id, f"%{filename.strip()}%", clamped),
                     ).fetchall()
                 else:
                     rows = self._conn.execute(
@@ -622,12 +661,15 @@ class RAGMemoryStore:
                                bm25(document_chunks_fts) AS rank
                         FROM document_chunks_fts
                         JOIN document_chunks c ON c.id = document_chunks_fts.rowid
+                        JOIN documents d ON d.id = c.doc_id
                         WHERE document_chunks_fts MATCH ?
+                          AND d.platform = ?
+                          AND d.scope_id = ?
                           AND c.scope_id = ?
                         ORDER BY rank ASC, c.chunk_index ASC
                         LIMIT ?
                         """,
-                        (fts_query, scope_id, clamped),
+                        (fts_query, platform, scope_id, scope_id, clamped),
                     ).fetchall()
             except sqlite3.Error as exc:
                 logger.warning("FTS5 search_documents gagal untuk '%s': %s", fts_query, exc)
@@ -657,7 +699,7 @@ class RAGMemoryStore:
         max_doc_hits: int = 4,
         max_chars: int = 4200,
     ) -> str:
-        """Build a strictly-scoped, grounded RAG context block so Yume never hallucinates across chats."""
+        """Build a strictly-scoped, grounded RAG context block for ONE single chat/channel only."""
         blocks: list[str] = []
 
         msg_hits = self.search_messages(
@@ -691,8 +733,8 @@ class RAGMemoryStore:
 
         combined = (
             "## KONTEKS RAG TERISOLASI (HANYA DARI CHAT/CHANNEL INI)\n"
-            "Aturan Anti-Halusinasi: Gunakan informasi di bawah hanya jika benar-benar relevan dengan pertanyaan user. "
-            "Jangan pernah mencampur atau mengarang fakta dari chat/server lain. Jika informasi tidak ada di konteks ini, "
+            "Aturan Anti-Halusinasi & Privasi: Gunakan informasi di bawah hanya jika benar-benar relevan dengan pertanyaan user. "
+            "Jangan pernah mencampur atau membocorkan info dari chat/grup/server/platform lain. Jika informasi tidak ada di konteks ini, "
             "katakan jujur atau panggil tool `search_chat_memory` / `search_documents`.\n\n"
             + "\n\n".join(blocks)
         )

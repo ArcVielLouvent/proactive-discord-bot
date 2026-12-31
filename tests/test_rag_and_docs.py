@@ -2,30 +2,55 @@ import io
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+import pytest
 from PIL import Image
 
+from bot.cogs.agent import resolve_authorized_discord_scope
 from bot.services.doc_reader import parse_document_bytes
 from bot.services.file_generator import create_file
+from bot.services.llm import WHATSAPP_TOOLS
 from bot.services.rag_memory import RAGMemoryStore, make_discord_scope, make_whatsapp_scope
 from bot.services.wa_server import should_reply_whatsapp
 
 
-def test_rag_memory_strict_isolation_between_discord_and_whatsapp(tmp_path: Path) -> None:
+def test_rag_memory_strict_isolation_between_discord_servers_channels_and_whatsapp(tmp_path: Path) -> None:
     store = RAGMemoryStore(db_path=tmp_path / "rag.db", tz_offset_hours=7)
     try:
-        dc_scope = make_discord_scope(111, 222)
+        dc_server1_ch1 = make_discord_scope(111, 222)
+        dc_server1_ch2 = make_discord_scope(111, 223)
+        dc_server2_ch1 = make_discord_scope(999, 888)
         wa_group_a = make_whatsapp_scope("1203630001@g.us")
         wa_group_b = make_whatsapp_scope("1203630002@g.us")
+        wa_dm = make_whatsapp_scope("62812345@s.whatsapp.net")
 
         now = time.time()
         store.add_message(
             platform="discord",
-            scope_id=dc_scope,
+            scope_id=dc_server1_ch1,
             channel_name="general",
             author_name="Armand",
             author_id="1",
             content="Deadline proyek KPL Asesmen 3 hari Jumat malam jam 23:59",
             timestamp=now - 3600,
+        )
+        store.add_message(
+            platform="discord",
+            scope_id=dc_server1_ch2,
+            channel_name="pengumuman",
+            author_name="Admin",
+            author_id="2",
+            content="Jadwal rapat sprint server 1 hari Senin jam 19:00",
+            timestamp=now - 3000,
+        )
+        store.add_message(
+            platform="discord",
+            scope_id=dc_server2_ch1,
+            channel_name="general",
+            author_name="OrangLain",
+            author_id="3",
+            content="Rahasia internal server 2 tentang jadwal rapat",
+            timestamp=now - 2400,
         )
         store.add_message(
             platform="whatsapp",
@@ -45,19 +70,46 @@ def test_rag_memory_strict_isolation_between_discord_and_whatsapp(tmp_path: Path
             content="Praktikum lab dibatalkan karena hujan deras",
             timestamp=now - 1200,
         )
+        store.add_message(
+            platform="whatsapp",
+            scope_id=wa_dm,
+            channel_name="DM Pribadi",
+            author_name="Armand",
+            author_id="62812345",
+            content="Catatan pribadi jadwal praktikum",
+            timestamp=now - 600,
+        )
 
-        # Discord cannot see WhatsApp memories
-        dc_hits = store.search_messages(dc_scope, "praktikum lab")
-        assert dc_hits == []
-        dc_kpl = store.search_messages(dc_scope, "deadline KPL")
-        assert len(dc_kpl) == 1
-        assert "Jumat" in dc_kpl[0].content
+        # Platform mismatch guard raises ValueError
+        with pytest.raises(ValueError):
+            store.add_message(
+                platform="whatsapp",
+                scope_id=dc_server1_ch1,
+                channel_name="x",
+                author_name="x",
+                author_id="x",
+                content="cross-platform injection",
+            )
 
-        # WhatsApp Group A cannot see Group B or Discord
-        wa_a_hits = store.search_messages(wa_group_a, "praktikum lab")
+        # Discord Server 1 Ch 1 cannot see Ch 2 automatically, nor Server 2, nor WA
+        assert store.search_messages(dc_server1_ch1, "jadwal rapat") == []
+        assert store.search_messages(dc_server1_ch1, "praktikum lab") == []
+        assert len(store.search_messages(dc_server1_ch1, "deadline KPL")) == 1
+
+        # Discord Server 2 cannot see Server 1
+        s2_hits = store.search_messages(dc_server2_ch1, "jadwal rapat")
+        assert len(s2_hits) == 1
+        assert "server 2" in s2_hits[0].content
+
+        # WhatsApp Group A, Group B, and DM are 100% isolated from each other & Discord
+        wa_a_hits = store.search_messages(wa_group_a, "praktikum")
         assert len(wa_a_hits) == 1
         assert "gedung D" in wa_a_hits[0].content
         assert store.search_messages(wa_group_a, "deadline KPL") == []
+
+        wa_dm_hits = store.search_messages(wa_dm, "praktikum")
+        assert len(wa_dm_hits) == 1
+        assert "Catatan pribadi" in wa_dm_hits[0].content
 
         # Timeframe filter: today_only vs days
         old_ts = now - (5 * 86400)
@@ -78,12 +130,87 @@ def test_rag_memory_strict_isolation_between_discord_and_whatsapp(tmp_path: Path
         store.close()
 
 
+def test_discord_cross_channel_same_server_rbac_and_cross_server_block() -> None:
+    member_user = SimpleNamespace(id=10)
+    bot_user = SimpleNamespace(id=999)
+
+    guild1 = SimpleNamespace(id=1001, me=bot_user, text_channels=[], threads=[], voice_channels=[])
+    guild2 = SimpleNamespace(id=2002, me=bot_user, text_channels=[], threads=[], voice_channels=[])
+
+    def _perms(view: bool, read_hist: bool):
+        return SimpleNamespace(view_channel=view, read_message_history=read_hist)
+
+    ch1 = SimpleNamespace(
+        id=11,
+        name="general",
+        guild=guild1,
+        permissions_for=lambda m: _perms(True, True),
+    )
+    ch2_public = SimpleNamespace(
+        id=12,
+        name="pengumuman",
+        guild=guild1,
+        permissions_for=lambda m: _perms(True, True),
+    )
+    ch3_admin_secret = SimpleNamespace(
+        id=13,
+        name="admin-rahasia",
+        guild=guild1,
+        permissions_for=lambda m: _perms(False, False) if m.id == member_user.id else _perms(True, True),
+    )
+    ch_other_server = SimpleNamespace(
+        id=21,
+        name="general-server-2",
+        guild=guild2,
+        permissions_for=lambda m: _perms(True, True),
+    )
+
+    guild1.text_channels = [ch1, ch2_public, ch3_admin_secret]
+    guild1.get_channel_or_thread = lambda cid: {11: ch1, 12: ch2_public, 13: ch3_admin_secret}.get(cid)
+
+    # 1. Default (empty requested_channel) -> stays on ch1
+    target, scope, err = resolve_authorized_discord_scope(
+        guild=guild1, current_channel=ch1, author=member_user, requested_channel=""
+    )
+    assert err is None and target is ch1 and scope == "discord:1001:11"
+
+    # 2. Explicit same-server public channel (#pengumuman) -> ALLOWED
+    target, scope, err = resolve_authorized_discord_scope(
+        guild=guild1, current_channel=ch1, author=member_user, requested_channel="#pengumuman"
+    )
+    assert err is None and target is ch2_public and scope == "discord:1001:12"
+
+    # 3. Explicit same-server PRIVATE channel (#admin-rahasia) where author has no read perm -> DENIED
+    target, scope, err = resolve_authorized_discord_scope(
+        guild=guild1, current_channel=ch1, author=member_user, requested_channel="#admin-rahasia"
+    )
+    assert target is None and scope is None and err is not None
+
+    # 4. Cross-server attempt (using server 2's channel ID) -> DENIED
+    target, scope, err = resolve_authorized_discord_scope(
+        guild=guild1, current_channel=ch1, author=member_user, requested_channel=f"<#{ch_other_server.id}>"
+    )
+    assert target is None and scope is None and err is not None
+
+    # 5. DM attempt to read any channel -> DENIED
+    dm_ch = SimpleNamespace(id=555, name="dm")
+    target, scope, err = resolve_authorized_discord_scope(
+        guild=None, current_channel=dm_ch, author=member_user, requested_channel="#pengumuman"
+    )
+    assert target is None and scope is None and err is not None
+
+
+def test_whatsapp_tools_have_zero_cross_channel_parameters() -> None:
+    for tool in WHATSAPP_TOOLS:
+        props = tool["function"]["parameters"].get("properties", {})
+        assert "channel" not in props, f"WA tool {tool['function']['name']} must not expose 'channel' param!"
+
+
 def test_universal_doc_reader_and_rag_indexing(tmp_path: Path) -> None:
     store = RAGMemoryStore(db_path=tmp_path / "docs.db")
     try:
         scope = make_whatsapp_scope("628123456@s.whatsapp.net")
 
-        # 1. DOCX
         docx_gen = create_file(
             "laporan.docx",
             "# Evaluasi Q4\n\nPendapatan naik 35% berkat otomatisasi cloud.\n\n| Bulan | Omzet |\n|---|---|\n| Okt | 120 |\n| Nov | 180 |",
@@ -94,7 +221,6 @@ def test_universal_doc_reader_and_rag_indexing(tmp_path: Path) -> None:
         assert "35%" in parsed_docx.preview_text
         assert len(parsed_docx.chunks) >= 1
 
-        # 2. XLSX
         xlsx_gen = create_file(
             "budget.xlsx",
             sheets=[{"name": "Biaya", "headers": ["Item", "Harga"], "rows": [["VPS", "100"], ["Domain", "200"]]}],
@@ -103,7 +229,6 @@ def test_universal_doc_reader_and_rag_indexing(tmp_path: Path) -> None:
         assert parsed_xlsx.file_type == "xlsx"
         assert "Ringkasan Numerik" in parsed_xlsx.preview_text
 
-        # 3. PPTX
         pptx_gen = create_file(
             "deck.pptx",
             title="Pitch Deck",
@@ -113,12 +238,10 @@ def test_universal_doc_reader_and_rag_indexing(tmp_path: Path) -> None:
         assert parsed_pptx.file_type == "pptx"
         assert "Ekspansi B2B" in parsed_pptx.preview_text
 
-        # 4. CSV
         parsed_csv = parse_document_bytes("data.csv", b"Kota,Jumlah\nBandung,120\nJakarta,240\n")
         assert parsed_csv.file_type == "csv"
         assert "sum=360.00" in parsed_csv.preview_text
 
-        # 5. ZIP containing a markdown file
         zbuf = io.BytesIO()
         with zipfile.ZipFile(zbuf, "w") as zf:
             zf.writestr("catatan.md", "# Arsitektur\nMenggunakan SQLite FTS5 untuk RAG ringan.")
@@ -126,14 +249,12 @@ def test_universal_doc_reader_and_rag_indexing(tmp_path: Path) -> None:
         assert parsed_zip.file_type == "zip"
         assert "SQLite FTS5" in parsed_zip.preview_text
 
-        # 6. Image -> multimodal data URI
         img_buf = io.BytesIO()
         Image.new("RGB", (200, 120), (14, 165, 233)).save(img_buf, format="PNG")
         parsed_img = parse_document_bytes("struk.png", img_buf.getvalue(), content_type="image/png")
         assert parsed_img.is_image is True
         assert parsed_img.image_data_uri.startswith("data:image/png;base64,")
 
-        # Index DOCX into WA scope and verify isolated RAG retrieval
         store.index_document(
             platform="whatsapp",
             scope_id=scope,
@@ -148,29 +269,23 @@ def test_universal_doc_reader_and_rag_indexing(tmp_path: Path) -> None:
         found = store.search_documents(scope, "otomatisasi cloud")
         assert len(found) >= 1
         assert found[0].filename == "laporan.docx"
-        # Different scope cannot see this document
         assert store.search_documents(make_discord_scope(1, 2), "otomatisasi cloud") == []
     finally:
         store.close()
 
 
 def test_whatsapp_trigger_rules_non_proactive_no_manual_tag_needed() -> None:
-    # Private DM: always replies without tag or wake word
     ok, cleaned = should_reply_whatsapp(is_group=False, text="ringkas chat hari ini")
     assert ok and cleaned == "ringkas chat hari ini"
 
-    # Private DM with attachment only
     ok, cleaned = should_reply_whatsapp(is_group=False, text="", has_attachment=True)
     assert ok and "analisis" in cleaned.lower()
 
-    # Group: normal chatter -> silent (proactive OFF on WA!)
     ok, _ = should_reply_whatsapp(is_group=True, text="eh besok kuliah jam berapa ya?")
     assert not ok
 
-    # Group: call by name "yume ..." without needing @tag -> replies!
     ok, cleaned = should_reply_whatsapp(is_group=True, text="Yume, ringkas chat grup 3 hari terakhir dong")
     assert ok and cleaned == "ringkas chat grup 3 hari terakhir dong"
 
-    # Group: reply to Yume's message -> replies without needing name or tag
     ok, cleaned = should_reply_whatsapp(is_group=True, text="bikin jadi PDF dong", is_reply_to_bot=True)
     assert ok and cleaned == "bikin jadi PDF dong"

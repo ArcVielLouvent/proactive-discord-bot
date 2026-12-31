@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_CURRENT_CHANNEL_ALIASES = {"", "current", "this", "ini", "channel ini", "disini", "di sini"}
+
 
 def _strip_bot_mention(content: str, bot_id: int | None, bot_name: str = "Yume") -> str:
     cleaned = content or ""
@@ -50,6 +52,117 @@ def _matches_name_call(content: str, bot_name: str) -> bool:
     if not content or not bot_name:
         return False
     return bool(re.match(rf"^\s*@?{re.escape(bot_name)}(?:[,:\s]+|$)", content, flags=re.IGNORECASE))
+
+
+def _normalize_channel_name(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").strip().lstrip("#").lower()).strip("-")
+
+
+def resolve_authorized_discord_scope(
+    *,
+    guild: discord.Guild | None,
+    current_channel: Any,
+    author: Any,
+    requested_channel: str = "",
+) -> tuple[Any | None, str | None, str | None]:
+    """Resolve target Discord channel & RAG scope with strict same-server + user permission enforcement.
+
+    Security boundaries:
+    - Default (no `requested_channel`): strictly stays on `current_channel`.
+    - Cross-server: IMPOSSIBLE (only inspects channels/threads belonging to `guild` and verifies `target.guild.id == guild.id`).
+    - DM: IMPOSSIBLE to query any guild channel.
+    - Same-server cross-channel: ONLY allowed when explicitly named AND both `author` and `guild.me`
+      hold `view_channel` + `read_message_history` on the target channel (prevents reading private/admin channels).
+    """
+    current_id = getattr(current_channel, "id", 0)
+    current_scope = make_discord_scope(guild.id if guild else None, current_id)
+
+    raw_req = (requested_channel or "").strip()
+    if raw_req.lower() in _CURRENT_CHANNEL_ALIASES:
+        return current_channel, current_scope, None
+
+    # Allow naming the current channel itself
+    current_name = getattr(current_channel, "name", "")
+    if current_name and _normalize_channel_name(raw_req) == _normalize_channel_name(current_name):
+        return current_channel, current_scope, None
+
+    if guild is None:
+        return (
+            None,
+            None,
+            "Demi privasi, di DM aku hanya bisa mengakses memori dan dokumen dari DM ini saja (tidak bisa membaca channel server).",
+        )
+
+    # Search STRICTLY within this guild (NEVER global bot.get_channel)
+    target: Any | None = None
+    id_match = re.search(r"\d{15,22}", raw_req)
+    if id_match:
+        cid = int(id_match.group(0))
+        getter = getattr(guild, "get_channel_or_thread", None) or getattr(guild, "get_channel", None)
+        if callable(getter):
+            target = getter(cid)
+
+    if target is None:
+        norm_req = _normalize_channel_name(raw_req)
+        raw_lower = raw_req.lstrip("#").lower()
+        candidates = list(getattr(guild, "text_channels", []) or []) + list(getattr(guild, "threads", []) or [])
+        candidates += list(getattr(guild, "voice_channels", []) or [])
+
+        for ch in candidates:
+            ch_name = (getattr(ch, "name", "") or "").lower()
+            if ch_name == raw_lower or (norm_req and _normalize_channel_name(ch_name) == norm_req):
+                target = ch
+                break
+        if target is None and norm_req:
+            for ch in candidates:
+                ch_name = getattr(ch, "name", "") or ""
+                if norm_req in _normalize_channel_name(ch_name):
+                    target = ch
+                    break
+
+    # Verify target strictly belongs to this exact guild (prevents any cross-server ID spoofing)
+    target_guild = getattr(target, "guild", None) if target is not None else None
+    if target is None or target_guild is None or getattr(target_guild, "id", None) != guild.id:
+        return (
+            None,
+            None,
+            f"Channel `{raw_req}` tidak ditemukan di server ini atau kamu tidak memiliki izin untuk membacanya. "
+            "Demi privasi, aku tidak bisa mengakses channel dari server lain.",
+        )
+
+    # Enforce Discord RBAC: requester MUST have view_channel + read_message_history on target channel
+    perms_for = getattr(target, "permissions_for", None)
+    if callable(perms_for):
+        try:
+            author_perms = perms_for(author)
+        except Exception:
+            author_perms = None
+        if not (
+            author_perms is not None
+            and getattr(author_perms, "view_channel", False)
+            and getattr(author_perms, "read_message_history", False)
+        ):
+            # Intentionally generic message so existence of hidden/private channels is not leaked
+            return (
+                None,
+                None,
+                f"Channel `{raw_req}` tidak ditemukan di server ini atau kamu tidak memiliki izin untuk membacanya.",
+            )
+
+        bot_member = getattr(guild, "me", None)
+        if bot_member is not None:
+            bot_perms = perms_for(bot_member)
+            if not (
+                getattr(bot_perms, "view_channel", False)
+                and getattr(bot_perms, "read_message_history", False)
+            ):
+                return (
+                    None,
+                    None,
+                    f"Aku tidak punya izin membaca riwayat pesan di channel `#{getattr(target, 'name', raw_req)}`.",
+                )
+
+    return target, make_discord_scope(guild.id, target.id), None
 
 
 class AgentCog(commands.Cog):
@@ -243,11 +356,11 @@ class AgentCog(commands.Cog):
         focus: str,
     ) -> tuple[str, discord.File | None]:
         tf = (timeframe or "recent").strip().lower()
+        target_name_label = f"#{getattr(channel, 'name', 'channel')}"
         transcript = ""
         msg_count = 0
         period_label = ""
 
-        # Use SQLite RAG timeframe queries for 'today' or 'days', with fallback to live Discord history
         if tf in {"today", "days"}:
             stored = await asyncio.to_thread(
                 self.bot.rag_memory.get_messages_by_timeframe,
@@ -269,7 +382,7 @@ class AgentCog(commands.Cog):
                     ts = msg.created_at.strftime("%Y-%m-%d %H:%M")
                     lines.append(f"[{ts}] {msg.author.display_name}: {msg.content.strip()[:400]}")
             if not lines:
-                return "Belum ada riwayat pesan teks yang bisa aku rangkum di channel ini.", None
+                return f"Belum ada riwayat pesan teks yang bisa aku rangkum di {target_name_label}.", None
             lines.reverse()
             transcript = "\n".join(lines)[:14000]
             msg_count = len(lines)
@@ -277,7 +390,7 @@ class AgentCog(commands.Cog):
 
         focus_instruction = f" Fokuskan ringkasan pada: {focus}." if focus else ""
         prompt = (
-            f"Rangkum diskusi Discord berikut ({period_label}, {msg_count} pesan) secara terstruktur dalam Markdown dengan bagian: "
+            f"Rangkum diskusi Discord di {target_name_label} ({period_label}, {msg_count} pesan) secara terstruktur dalam Markdown dengan bagian: "
             "# Ringkasan Diskusi, ## Poin Utama, ## Keputusan / Kesimpulan, dan ## Action Items. "
             f"Jangan mengarang hal yang tidak ada di transkrip.{focus_instruction}\n\nTranskrip:\n{transcript}"
         )
@@ -299,20 +412,20 @@ class AgentCog(commands.Cog):
         ext = f".{output_format}"
         raw_name = filename.strip() if filename else f"ringkasan_channel{ext}"
         if Path(raw_name).suffix.lower() in ALLOWED_EXTENSIONS:
-            target_name = f"{Path(raw_name).stem}{ext}"
+            target_file_name = f"{Path(raw_name).stem}{ext}"
         else:
-            target_name = f"{raw_name}{ext}"
+            target_file_name = f"{raw_name}{ext}"
 
         generated = await create_file_async(
-            target_name,
+            target_file_name,
             summary_text,
-            title="Ringkasan Diskusi Channel",
+            title=f"Ringkasan Diskusi {target_name_label}",
             subtitle=f"Rangkuman otomatis ({period_label}, {msg_count} pesan)",
             theme="ocean",
         )
         dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
         return (
-            f"Ini ya! Ringkasan dari **{period_label}** ({msg_count} pesan) sudah aku siapkan (`{generated.filename}`):",
+            f"Ini ya! Ringkasan dari **{target_name_label}** ({period_label}, {msg_count} pesan) sudah aku siapkan (`{generated.filename}`):",
             dfile,
         )
 
@@ -418,7 +531,7 @@ class AgentCog(commands.Cog):
         channel_name = getattr(channel, "name", "dm")
         scope_id = make_discord_scope(guild.id if guild else None, channel_id)
 
-        # Pull recent strictly-scoped history from persistent RAG DB (falls back to in-RAM memory)
+        # Pull recent strictly-scoped history ONLY for this channel (no automatic cross-channel leak)
         recent_rows = await asyncio.to_thread(
             self.bot.rag_memory.get_recent_messages,
             scope_id,
@@ -447,8 +560,11 @@ class AgentCog(commands.Cog):
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         if recent_rows:
-            # Skip last row if it duplicates the exact incoming user message already persisted
-            hist_slice = recent_rows[:-1] if (reply_to and recent_rows and recent_rows[-1].external_id == str(reply_to.id)) else recent_rows
+            hist_slice = (
+                recent_rows[:-1]
+                if (reply_to and recent_rows and recent_rows[-1].external_id == str(reply_to.id))
+                else recent_rows
+            )
             for row in hist_slice[-10:]:
                 role = "assistant" if row.is_bot else "user"
                 content = row.content if row.is_bot else f"[{row.author_name}]: {row.content}"
@@ -456,7 +572,6 @@ class AgentCog(commands.Cog):
         else:
             messages.extend(self.bot.memory.get(channel_id))
 
-        # Assemble current user message + parsed attachments + Vision data URIs
         turn_parts = [f"[{author.display_name}]: {user_text}"]
         image_uris: list[str] = []
         for pdoc in parsed_docs or []:
@@ -568,45 +683,78 @@ class AgentCog(commands.Cog):
                         )
 
                 elif fn_name == "search_chat_memory":
-                    hits = await asyncio.to_thread(
-                        self.bot.rag_memory.search_messages,
-                        scope_id,
-                        str(args.get("query", "")),
-                        days=int(args["days"]) if args.get("days") else None,
-                        limit=int(args.get("limit", 8)),
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
                     )
-                    tool_out = (
-                        "Tidak ditemukan pesan yang cocok di riwayat channel ini."
-                        if not hits
-                        else self.bot.rag_memory.format_messages_transcript(hits, max_chars=6000)
-                    )
+                    if scope_err or not target_scope:
+                        tool_out = scope_err or "Akses ditolak."
+                    else:
+                        hits = await asyncio.to_thread(
+                            self.bot.rag_memory.search_messages,
+                            target_scope,
+                            str(args.get("query", "")),
+                            days=int(args["days"]) if args.get("days") else None,
+                            limit=int(args.get("limit", 8)),
+                        )
+                        ch_label = f"#{getattr(target_ch, 'name', 'channel')}"
+                        tool_out = (
+                            f"Tidak ditemukan pesan yang cocok di riwayat {ch_label}."
+                            if not hits
+                            else f"[Sumber: {ch_label}]\n"
+                            + self.bot.rag_memory.format_messages_transcript(hits, max_chars=6000)
+                        )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "search_documents":
-                    chunks = await asyncio.to_thread(
-                        self.bot.rag_memory.search_documents,
-                        scope_id,
-                        str(args.get("query", "")),
-                        filename=str(args.get("filename", "")),
-                        limit=int(args.get("limit", 6)),
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
                     )
-                    tool_out = (
-                        "Tidak ditemukan potongan dokumen yang cocok di channel ini."
-                        if not chunks
-                        else "\n\n".join(f"[{ch.filename} | {ch.section_label}]\n{ch.content}" for ch in chunks)
-                    )
+                    if scope_err or not target_scope:
+                        tool_out = scope_err or "Akses ditolak."
+                    else:
+                        chunks = await asyncio.to_thread(
+                            self.bot.rag_memory.search_documents,
+                            target_scope,
+                            str(args.get("query", "")),
+                            filename=str(args.get("filename", "")),
+                            limit=int(args.get("limit", 6)),
+                        )
+                        ch_label = f"#{getattr(target_ch, 'name', 'channel')}"
+                        tool_out = (
+                            f"Tidak ditemukan potongan dokumen yang cocok di {ch_label}."
+                            if not chunks
+                            else f"[Sumber channel: {ch_label}]\n"
+                            + "\n\n".join(f"[{ch.filename} | {ch.section_label}]\n{ch.content}" for ch in chunks)
+                        )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "list_documents":
-                    docs = await asyncio.to_thread(self.bot.rag_memory.list_documents, scope_id)
-                    tool_out = (
-                        "Belum ada dokumen yang pernah diunggah di channel ini."
-                        if not docs
-                        else "\n".join(
-                            f"- `{d.filename}` ({d.file_type.upper()}, {d.page_count} bagian, diunggah oleh {d.uploaded_by})"
-                            for d in docs
-                        )
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
                     )
+                    if scope_err or not target_scope:
+                        tool_out = scope_err or "Akses ditolak."
+                    else:
+                        docs = await asyncio.to_thread(self.bot.rag_memory.list_documents, target_scope)
+                        ch_label = f"#{getattr(target_ch, 'name', 'channel')}"
+                        tool_out = (
+                            f"Belum ada dokumen yang pernah diunggah di {ch_label}."
+                            if not docs
+                            else f"[Dokumen di {ch_label}]\n"
+                            + "\n".join(
+                                f"- `{d.filename}` ({d.file_type.upper()}, {d.page_count} bagian, diunggah oleh {d.uploaded_by})"
+                                for d in docs
+                            )
+                        )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "render_learning_card":
@@ -736,9 +884,22 @@ class AgentCog(commands.Cog):
                     return
 
                 elif fn_name == "summarize_channel_history":
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
+                    )
+                    if scope_err or not target_scope or target_ch is None:
+                        await self._send_reply(
+                            channel=channel,
+                            reply_to=reply_to,
+                            content=scope_err or "Akses ke channel tersebut ditolak.",
+                        )
+                        return
                     text, dfile = await self._summarize_channel(
-                        channel=channel,
-                        scope_id=scope_id,
+                        channel=target_ch,
+                        scope_id=target_scope,
                         timeframe=str(args.get("timeframe", "recent")),
                         days=int(args.get("days", 3)),
                         limit=int(args.get("limit", 80)),
@@ -911,7 +1072,6 @@ class AgentCog(commands.Cog):
         bot_name = self.bot.settings.bot_name
         user_text = _strip_bot_mention(message.content, self.bot.user.id, bot_name)
 
-        # Persist DM message into RAG DB (guild messages are already persisted by ProactiveCog)
         if is_dm and (message.content.strip() or message.attachments):
             att_note = (
                 " " + " ".join(f"[Mengirim file: {a.filename}]" for a in message.attachments[:3])
