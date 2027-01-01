@@ -44,19 +44,16 @@ _MUSIC_PLAY_VERB_RE = re.compile(
     r"\b(mainkan|mainin|putar|putarkan|putarin|play|setel|stel|nyalain|nyalakan|dengerin|dengarkan|queue|antre|antrean|playlist|lagu|musik)\b",
     re.IGNORECASE,
 )
-_LEADING_PLAY_CMD_RE = re.compile(
-    r"^(?:tolong\s+|coba\s+|bisa\s+)?(?:mainkan|mainin|putar|putarkan|putarin|play|setel|stel)\s+(?:lagu\s+|musik\s+|track\s+)?(.+)$",
-    re.IGNORECASE,
-)
 _NON_PLAY_URL_INTENT_RE = re.compile(
     r"\b(rangkum|ringkas|baca|transkrip|jelaskan|analisis|simpan|catat|siapa|apa isi|tentang apa|download|unduh)\b",
     re.IGNORECASE,
 )
-_NON_MUSIC_IDIOM_RE = re.compile(
-    r"\b(peran|roleplay|karakter|otak|balik|arah|pdf|docx|pptx|excel|kode|script|skrip|channel|server)\b",
+_LEADING_PLAY_CMD_RE = re.compile(
+    r"^(?:tolong\s+|coba\s+)?(?:mainkan|mainin|putar|putarkan|putarin|play|setel|stel)\s+(?:lagu\s+|musik\s+)?(.+)$",
     re.IGNORECASE,
 )
-_PLAY_CHOICE_HINT_RE = re.compile(r"\b(opsi|pilihan|pilih|beberapa|kandidat)\b", re.IGNORECASE)
+_NON_MUSIC_PLAY_NOUN_RE = re.compile(r"\b(peran|roleplay|game|catur|tebak|karakter|skenario|drama)\b", re.IGNORECASE)
+_WANTS_OPTIONS_RE = re.compile(r"\b(opsi|pilihan|mau pilih|kasih pilihan|berikan opsi|pilih dulu)\b", re.IGNORECASE)
 
 _MUSIC_CONTROL_SHORTCUTS: dict[str, set[str]] = {
     "stop": {
@@ -126,7 +123,7 @@ def detect_direct_music_shortcut(
     in_voice: bool = False,
     user_in_voice: bool = False,
 ) -> tuple[str, str] | None:
-    """Fast deterministic music routing so direct URLs, controls, and in-VC play requests never get roleplayed."""
+    """Fast deterministic music routing so direct music URLs, voice play requests & controls never get roleplayed."""
     raw = (user_text or "").strip()
     if not raw:
         return None
@@ -149,24 +146,14 @@ def detect_direct_music_shortcut(
             if cleaned in phrases:
                 return ("control", action)
 
-    # 3. Direct natural-language play command when requester is already inside a Voice Channel
-    if user_in_voice and len(raw) <= 130 and not _NON_MUSIC_IDIOM_RE.search(raw):
-        match = _LEADING_PLAY_CMD_RE.match(raw)
-        if match:
-            query_body = match.group(1).strip()
-            if query_body and not query_body.lower().startswith(("ini ", "itu ")):
-                wants_options = bool(_PLAY_CHOICE_HINT_RE.search(query_body))
-                # Strip polite/choice phrasing so search query stays clean for YouTube Music / YouTube
-                cleaned_q = re.sub(
-                    r"\b(di\s+(?:youtube|yotube|yt|spotify|soundcloud)|berikan\s+opsi|kasih\s+opsi|aku\s+mau\s+pilih|mau\s+pilih|dong|ya|yah|pls|please)\b",
-                    " ",
-                    query_body,
-                    flags=re.IGNORECASE,
-                )
-                cleaned_q = re.sub(r"[,.;]+", " ", cleaned_q)
-                cleaned_q = re.sub(r"\s+", " ", cleaned_q).strip()
-                if len(cleaned_q) >= 2:
-                    return ("play_query_choice" if wants_options else "play_query", cleaned_q)
+    # 3. Direct natural-language play command when the user is already sitting in a Voice Channel
+    if user_in_voice and len(raw) <= 140 and "http://" not in raw.lower() and "https://" not in raw.lower():
+        m = _LEADING_PLAY_CMD_RE.match(raw)
+        if m and not _NON_MUSIC_PLAY_NOUN_RE.search(raw):
+            song_query = m.group(1).strip().rstrip("?!.")
+            if song_query:
+                kind = "play_query_pick" if _WANTS_OPTIONS_RE.search(raw) else "play_query"
+                return (kind, song_query)
 
     return None
 
@@ -696,12 +683,12 @@ class AgentCog(commands.Cog):
                     )
                     await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
                     return
-                if kind in {"play_query", "play_query_choice"}:
+                if kind in {"play_query", "play_query_pick"}:
                     text, view = await music_cog.resolve_and_play(
                         guild=guild,
                         requester=author,
                         query=value,
-                        ambiguous=(kind == "play_query_choice"),
+                        ambiguous=(kind == "play_query_pick"),
                         text_channel=channel,
                     )
                     await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)

@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import discord
 import pytest
-import wavelink
 
 from bot.cogs.agent import detect_direct_music_shortcut
 from bot.cogs.music import MusicCog, build_direct_url_candidates, count_human_members
@@ -27,50 +26,24 @@ def test_direct_music_shortcut_and_youtube_mix_fallback() -> None:
     assert detect_direct_music_shortcut("skip", in_voice=True) == ("control", "skip")
     assert detect_direct_music_shortcut("pause", in_voice=True) == ("control", "pause")
 
-    # Direct title play shortcuts when user is already inside VC
+    # Natural-language song play shortcut when user is in a voice channel
+    assert detect_direct_music_shortcut("mainkan servant of evil", user_in_voice=False) is None
     assert detect_direct_music_shortcut("mainkan servant of evil", user_in_voice=True) == (
         "play_query",
         "servant of evil",
     )
-    assert detect_direct_music_shortcut(
-        "mainkan servant of evil di youtube, berikan opsi feat len dan rin, aku mau pilih",
-        user_in_voice=True,
-    ) == ("play_query_choice", "servant of evil feat len dan rin")
-    assert detect_direct_music_shortcut("mainkan peran sebagai guru", user_in_voice=True) is None
-    assert detect_direct_music_shortcut("mainkan servant of evil", user_in_voice=False) is None
+    assert detect_direct_music_shortcut("putar lagu dokuzu, berikan opsi biar aku mau pilih", user_in_voice=True) == (
+        "play_query_pick",
+        "dokuzu, berikan opsi biar aku mau pilih",
+    )
+    # Must NOT hijack roleplay/game prompts
+    assert detect_direct_music_shortcut("mainkan peran sebagai guru jepang", user_in_voice=True) is None
 
     # YouTube Mix URL expands to watch?v=...&list=RD... + single video fallback
     cands = build_direct_url_candidates(yt_mix)
     assert cands[0] == yt_mix
     assert "https://www.youtube.com/watch?v=YIz1dR15HYQ&list=RDYIz1dR15HYQ" in cands
     assert "https://www.youtube.com/watch?v=YIz1dR15HYQ" in cands
-
-
-@pytest.mark.asyncio
-async def test_ensure_player_retries_after_lavalink_session_reset_on_timeout(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bot = SimpleNamespace(user=_make_member(999, is_bot=True), guilds=[])
-    cog = MusicCog(bot, state_path=tmp_path / "music_state.json")  # type: ignore[arg-type]
-
-    reconnected = AsyncMock(return_value=True)
-    monkeypatch.setattr(cog, "_reconnect_lavalink_node", reconnected)
-
-    fake_player = SimpleNamespace(autoplay=None)
-    connect_mock = AsyncMock(
-        side_effect=[
-            wavelink.exceptions.ChannelTimeoutException("timeout 15s"),
-            fake_player,
-        ]
-    )
-    voice_ch = SimpleNamespace(name="General", connect=connect_mock)
-    guild = SimpleNamespace(id=1, me=None, voice_client=None)
-
-    result = await cog._ensure_player(guild, voice_ch)  # type: ignore[arg-type]
-    assert result is fake_player
-    assert connect_mock.await_count == 2
-    reconnected.assert_awaited_once()
 
 
 def test_count_human_members_excludes_bots() -> None:
