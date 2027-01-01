@@ -37,15 +37,63 @@ IDLE_DISCONNECT_SECONDS = 180.0
 CHECKPOINT_INTERVAL_SECONDS = 5.0
 MAX_RESUME_AGE_SECONDS = 600.0  # Auto-resume only if bot was down < 10 minutes
 VOICE_CONNECT_TIMEOUT_SECONDS = 25.0
+FALLBACK_TTL_SECONDS = 300.0
 _YT_MIX_ID_RE = re.compile(r"^RD(?:AMVM|CLAK5uy_|MM|EM)?([A-Za-z0-9_-]{11})$")
+_NOISE_TAG_RE = re.compile(
+    r"[\(\[\【]\s*(?:full(?:\s+ver(?:sion)?)?|official\s*(?:music\s*)?video|mv|audio|lyrics?|color\s*coded\s*lyrics?|hd|4k)\s*[\)\]\】]",
+    re.IGNORECASE,
+)
+
+
+def classify_track_exception(err_text: str) -> tuple[str, str]:
+    """Classify a Lavalink TrackException message into (category, user_hint)."""
+    lower = (err_text or "").lower()
+    if any(
+        k in lower
+        for k in (
+            "not made this video available in your country",
+            "available in your country",
+            "geo",
+            "country",
+            "region",
+        )
+    ):
+        return (
+            "geo_blocked",
+            "Video ini diblokir wilayah (*geo-block*) oleh uploader untuk region server VM (US), "
+            "bukan masalah login/OAuth. Coba link SoundCloud atau versi upload/cover lain yang tersedia global.",
+        )
+    if any(k in lower for k in ("scriptextractionexception", "must find sig function", "cipher")):
+        return (
+            "yt_cipher",
+            "YouTube sedang mengubah script player-nya sementara. Coba link SoundCloud atau tunggu update `youtube-plugin`.",
+        )
+    if any(k in lower for k in ("not a bot", "requires login", "sign in", "age-restricted", "confirm your age")):
+        return (
+            "yt_auth",
+            "IP server GCP sedang diminta login/verifikasi bot oleh YouTube. "
+            "Coba link SoundCloud dulu, atau aktifkan blok `oauth` (pakai akun Google cadangan) di `lavalink/application.yml`.",
+        )
+    return (
+        "generic",
+        "Coba lagu lain atau pakai link SoundCloud kalau sumber audio utamanya sedang bermasalah.",
+    )
+
+
+def _clean_author_name(author: str) -> str:
+    return re.sub(r"\s*-\s*topic\s*$", "", (author or "").strip(), flags=re.IGNORECASE).strip()
+
+
+def _clean_search_title(title: str) -> str:
+    cleaned = _NOISE_TAG_RE.sub(" ", (title or "").strip())
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 class YumePlayer(wavelink.Player):
     """Wavelink Player subclass fixing two upstream issues:
     1. Race condition when Discord sends VOICE_SERVER_UPDATE before VOICE_STATE_UPDATE
        (upstream on_voice_state_update sets session_id/channel_id without calling _dispatch_voice_update).
-    2. Silent disconnect + 30s hang when Lavalink rejects _update_player (now retries transient 5xx once,
-       logs exact error, and fails fast).
+    2. Silent disconnect + 30s hang when Lavalink rejects _update_player (retries once on transient 500, logs exact error, fails fast).
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -86,7 +134,7 @@ class YumePlayer(wavelink.Player):
         if resolved_channel_id:
             voice_payload["channelId"] = resolved_channel_id
 
-        last_err = ""
+        err_str = ""
         for attempt in range(2):
             try:
                 await self.node._update_player(self.guild.id, data={"voice": voice_payload})  # type: ignore[arg-type]
@@ -95,9 +143,23 @@ class YumePlayer(wavelink.Player):
                 self._connection_event.set()
                 return
             except Exception as exc:
-                last_err = str(exc)
-                lower_err = last_err.lower()
+                err_str = str(exc)
+                lower_err = err_str.lower()
+                is_transient_500 = any(k in lower_err for k in ("status=500", "status=502", "status=503", "timeout"))
+                if is_transient_500 and attempt == 0:
+                    logger.warning(
+                        "Lavalink voice update percobaan 1 gagal (%s), mencoba ulang dalam 1 detik...",
+                        err_str[:160],
+                    )
+                    await asyncio.sleep(1.0)
+                    continue
 
+                logger.error(
+                    "Lavalink voice update gagal di guild %s (channelId=%s): %s",
+                    self.guild.id,
+                    resolved_channel_id,
+                    err_str,
+                )
                 # Compatibility fallback for older Lavalink < 4.2 that rejects channelId
                 if "channelId" in voice_payload and any(
                     k in lower_err for k in ("400", "bad request", "unrecognized", "unknown property")
@@ -115,31 +177,16 @@ class YumePlayer(wavelink.Player):
                         )
                         return
                     except Exception as exc2:
-                        last_err = str(exc2)
-
-                # Retry once on transient 500/timeout (e.g. e2-micro GC pause during Discord voice/DAVE handshake)
-                if attempt == 0 and any(k in lower_err for k in ("500", "502", "503", "504", "timeout")):
-                    logger.warning(
-                        "Lavalink voice update gagal sementara di guild %s (percobaan 1/2), mencoba ulang: %s",
-                        self.guild.id,
-                        last_err[:180],
-                    )
-                    await asyncio.sleep(1.0)
-                    continue
+                        err_str = str(exc2)
+                        logger.error("Lavalink voice update fallback gagal di guild %s: %s", self.guild.id, err_str)
                 break
 
-        logger.error(
-            "Lavalink voice update gagal di guild %s (channelId=%s): %s",
-            self.guild.id,
-            resolved_channel_id,
-            last_err,
-        )
-        self.last_voice_error = last_err[:240]
+        self.last_voice_error = err_str[:240]
         try:
             await self.disconnect()
         except Exception:
             pass
-        # Unblock connect() immediately instead of waiting for ChannelTimeoutException
+        # Unblock connect() immediately instead of waiting 25-30s for ChannelTimeoutException
         self._connection_event.set()
 
 
@@ -201,7 +248,7 @@ def _default_state_path(bot: Any) -> Path:
 
 
 class MusicCog(commands.Cog):
-    """Multi-platform Lavalink + LavaSrc music engine with anti-mismatch NLP, auto-leave, and restart auto-resume."""
+    """Multi-platform Lavalink + LavaSrc music engine with anti-mismatch NLP, auto-fallback, auto-leave, and restart auto-resume."""
 
     def __init__(
         self,
@@ -221,6 +268,7 @@ class MusicCog(commands.Cog):
         self._text_channels: dict[int, discord.abc.Messageable] = {}
         self._leave_tasks: dict[int, asyncio.Task[None]] = {}
         self._leave_reasons: dict[int, str] = {}
+        self._fallback_tried: dict[tuple[int, str], float] = {}
         self.alone_timeout_seconds = alone_timeout_seconds
         self.idle_timeout_seconds = idle_timeout_seconds
         self.state_path = Path(state_path) if state_path is not None else _default_state_path(bot)
@@ -240,6 +288,147 @@ class MusicCog(commands.Cog):
                 task.cancel()
         self._leave_tasks.clear()
         self._leave_reasons.clear()
+        self._fallback_tried.clear()
+
+    def _clear_guild_fallbacks(self, guild_id: int) -> None:
+        stale = [key for key in self._fallback_tried if key[0] == guild_id]
+        for key in stale:
+            self._fallback_tried.pop(key, None)
+
+    def _mark_fallback_attempted(self, guild_id: int, track_key: str) -> bool:
+        """Return True if fallback has not yet been tried for this track recently, and mark it tried."""
+        now = time.monotonic()
+        expired = [k for k, ts in self._fallback_tried.items() if now - ts > FALLBACK_TTL_SECONDS]
+        for k in expired:
+            self._fallback_tried.pop(k, None)
+
+        norm = track_key.lower().strip()[:160]
+        if not norm:
+            return False
+        key = (guild_id, norm)
+        if key in self._fallback_tried:
+            return False
+        self._fallback_tried[key] = now
+        return True
+
+    def _has_failed_recently(self, guild_id: int, identifier: str) -> bool:
+        if not identifier:
+            return False
+        return (guild_id, identifier.lower().strip()[:160]) in self._fallback_tried
+
+    async def _search_fallback_candidates(self, query: str) -> list[wavelink.Playable]:
+        try:
+            res = await wavelink.Playable.search(query, source=None)
+            if isinstance(res, wavelink.Playlist):
+                return list(res.tracks[:8])
+            if res:
+                return list(res[:8])
+        except Exception as exc:
+            logger.debug("Fallback search '%s' gagal: %s", query[:80], exc)
+        return []
+
+    async def _try_fallback_track(
+        self,
+        player: wavelink.Player,
+        failed_track: Any,
+        *,
+        category: str,
+    ) -> tuple[Any, str] | None:
+        """Attempt automatic fallback (SoundCloud full track first, then alternate YouTube upload for geo-block)."""
+        guild = getattr(player, "guild", None)
+        if guild is None or not is_youtube_track(failed_track):
+            return None
+
+        vc_channel = getattr(player, "channel", None)
+        if vc_channel is not None and count_human_members(vc_channel) == 0:
+            return None
+
+        failed_id = str(getattr(failed_track, "identifier", "") or "").strip()
+        raw_title = str(getattr(failed_track, "title", "") or "").strip()
+        clean_title = _clean_search_title(raw_title) or raw_title
+        clean_author = _clean_author_name(str(getattr(failed_track, "author", "") or ""))
+        orig_len_ms = int(getattr(failed_track, "length", 0) or 0)
+
+        track_key = failed_id or raw_title or str(getattr(failed_track, "uri", "") or "")
+        if not self._mark_fallback_attempted(guild.id, track_key):
+            return None
+
+        base_query = (
+            f"{clean_title} {clean_author}".strip()
+            if (clean_title and clean_author and clean_author.lower() not in clean_title.lower())
+            else clean_title
+        )
+        if not base_query:
+            return None
+
+        intent = MusicIntent(artist=clean_author, track=clean_title, fallback_query=base_query)
+
+        def _pick_best(tracks: list[Any], *, avoid_short_preview: bool, exclude_yt_id: str = "") -> Any | None:
+            filtered: list[Any] = []
+            for t in tracks:
+                tid = str(getattr(t, "identifier", "") or "").strip()
+                if exclude_yt_id and tid == exclude_yt_id:
+                    continue
+                if tid and self._has_failed_recently(guild.id, tid):
+                    continue
+                t_len = int(getattr(t, "length", 0) or 0)
+                # Skip SoundCloud 30-second Go+ previews when the original song is a full-length track
+                if avoid_short_preview and orig_len_ms >= 90_000 and 0 < t_len <= 45_000:
+                    continue
+                filtered.append(t)
+
+            if not filtered:
+                return None
+
+            candidates = [
+                MusicCandidate(
+                    title=str(getattr(t, "title", "") or ""),
+                    author=str(getattr(t, "author", "") or ""),
+                    uri=str(getattr(t, "uri", "") or ""),
+                    length_ms=int(getattr(t, "length", 0) or 0),
+                    source=str(getattr(t, "source", "") or ""),
+                    raw=t,
+                )
+                for t in filtered
+            ]
+            ranked = rank_candidates(candidates, intent, original_query=clean_title)
+            best_cand, best_score = ranked[0]
+            if best_score < 0.35:
+                return None
+            return best_cand.raw
+
+        # 1. Try SoundCloud first (immune to YouTube geo-block & YouTube IP bot-check)
+        sc_queries = [f"scsearch:{base_query}"]
+        if clean_title != base_query:
+            sc_queries.append(f"scsearch:{clean_title}")
+        for sq in sc_queries:
+            found = await self._search_fallback_candidates(sq)
+            chosen = _pick_best(found, avoid_short_preview=True)
+            if chosen is not None:
+                chosen_id = str(getattr(chosen, "identifier", "") or getattr(chosen, "uri", "") or "")
+                if chosen_id:
+                    self._mark_fallback_attempted(guild.id, chosen_id)
+                await player.play(chosen, replace=True)
+                self.save_all_playback_states(preserve_existing_on_empty=True)
+                return chosen, "SoundCloud"
+
+        # 2. For geo-blocked YouTube videos, also try an alternate YouTube upload (different video ID)
+        if category == "geo_blocked":
+            yt_queries = [f"ytsearch:{base_query}"]
+            if clean_title != base_query:
+                yt_queries.append(f"ytsearch:{clean_title}")
+            for yq in yt_queries:
+                found = await self._search_fallback_candidates(yq)
+                chosen = _pick_best(found, avoid_short_preview=False, exclude_yt_id=failed_id)
+                if chosen is not None:
+                    chosen_id = str(getattr(chosen, "identifier", "") or "")
+                    if chosen_id:
+                        self._mark_fallback_attempted(guild.id, chosen_id)
+                    await player.play(chosen, replace=True)
+                    self.save_all_playback_states(preserve_existing_on_empty=True)
+                    return chosen, "YouTube alternatif"
+
+        return None
 
     def prepare_shutdown_snapshot(self) -> None:
         """Called by ProactiveBot.close() BEFORE voice clients disconnect so exact ms position is saved."""
@@ -556,6 +745,7 @@ class MusicCog(commands.Cog):
 
     async def _disconnect_and_cleanup(self, guild: discord.Guild, *, notice: str | None = None) -> bool:
         self._cancel_leave_task(guild.id)
+        self._clear_guild_fallbacks(guild.id)
         self.clear_guild_playback_state(guild.id)
         vc = guild.voice_client
         if vc is None:
@@ -660,6 +850,7 @@ class MusicCog(commands.Cog):
         if self.bot.user is not None and member.id == self.bot.user.id:
             if after.channel is None:
                 self._cancel_leave_task(guild.id)
+                self._clear_guild_fallbacks(guild.id)
                 if not self._shutting_down:
                     self.clear_guild_playback_state(guild.id)
             elif count_human_members(after.channel) == 0:
@@ -726,29 +917,53 @@ class MusicCog(commands.Cog):
             err_msg = getattr(exc_info, "message", None) or str(exc_info)
 
         err_text = str(err_msg)
-        logger.error("TrackException di guild %s untuk '%s': %s", player.guild.id, payload.track.title, err_text)
+        category, hint = classify_track_exception(err_text)
+        logger.error(
+            "TrackException (%s) di guild %s untuk '%s': %s",
+            category,
+            player.guild.id,
+            payload.track.title,
+            err_text,
+        )
         channel = self._text_channels.get(player.guild.id) or player.channel
-        if channel is not None:
-            lower_err = err_text.lower()
-            hint = "Coba lagu lain atau pakai link SoundCloud kalau YouTube lagi membatasi IP server."
-            if any(k in lower_err for k in ("all clients failed", "not a bot", "requires login")):
-                hint = (
-                    "IP server GCP sedang diminta login/verifikasi bot oleh YouTube. "
-                    "Coba link SoundCloud dulu, atau aktifkan blok `oauth` (pakai akun Google cadangan) "
-                    "di `lavalink/application.yml`."
+
+        if count_human_members(getattr(player, "channel", None)) == 0:
+            self._schedule_auto_leave(player.guild, delay=self.alone_timeout_seconds, reason="alone")
+            return
+
+        # Automatic fallback to SoundCloud (or alternate YouTube upload when geo-blocked)
+        fallback_result = await self._try_fallback_track(player, payload.track, category=category)
+        if fallback_result is not None:
+            fb_track, source_label = fallback_result
+            if self._leave_reasons.get(player.guild.id) == "idle":
+                self._cancel_leave_task(player.guild.id)
+            if channel is not None:
+                reason_note = (
+                    "diblokir wilayah (*geo-block*) di region server VM"
+                    if category == "geo_blocked"
+                    else "gagal diputar dari YouTube"
                 )
+                try:
+                    await channel.send(
+                        f"**{payload.track.title}** {reason_note}, jadi aku alihkan otomatis ke **{source_label}**:\n"
+                        f"**{fb_track.title}** — {fb_track.author} (`{format_duration(fb_track.length)}`)"
+                    )
+                except discord.HTTPException:
+                    pass
+            return
+
+        if channel is not None:
+            queue_note = "\n*(Aku lanjut ke lagu berikutnya di antrean ya.)*" if not player.queue.is_empty else ""
             try:
                 await channel.send(
                     f"Maaf ya, gagal memutar **{payload.track.title}** dari sumber audio.\n"
                     f"Alasan: `{err_text[:220]}`\n"
-                    f"{hint}"
+                    f"{hint}{queue_note}"
                 )
             except discord.HTTPException:
                 pass
 
-        if count_human_members(getattr(player, "channel", None)) == 0:
-            self._schedule_auto_leave(player.guild, delay=self.alone_timeout_seconds, reason="alone")
-        elif player.queue.is_empty and not player.playing:
+        if player.queue.is_empty and not player.playing:
             self.clear_guild_playback_state(player.guild.id)
             self._schedule_auto_leave(player.guild, delay=self.idle_timeout_seconds, reason="idle")
 
@@ -816,7 +1031,7 @@ class MusicCog(commands.Cog):
             logger.exception("Gagal terhubung ke Voice Channel")
             return (
                 f"Maaf ya, aku gagal terhubung ke Voice Channel `{voice_channel.name}`: `{str(exc)[:220]}`.\n"
-                "Coba cek `docker compose logs --tail=30 lavalink` atau restart container `lavalink`."
+                "Coba cek `docker compose logs --tail=30 lavalink` atau pastikan konfigurasi timeout Lavalink sudah diperbarui."
             )
 
         duration = format_duration(playable.length)
@@ -884,7 +1099,7 @@ class MusicCog(commands.Cog):
                     logger.exception("Gagal terhubung ke Voice Channel untuk playlist")
                     return (
                         f"Maaf ya, aku gagal terhubung ke Voice Channel `{voice_channel.name}`: `{str(exc)[:220]}`.\n"
-                        "Coba cek `docker compose logs --tail=30 lavalink` atau restart container `lavalink`."
+                        "Coba cek `docker compose logs --tail=30 lavalink` atau pastikan konfigurasi timeout Lavalink sudah diperbarui."
                     ), None
                 added = await player.queue.put_wait(tracks)
                 if not player.playing and not player.queue.is_empty:
@@ -905,6 +1120,10 @@ class MusicCog(commands.Cog):
         if not search_queries:
             return "Kasih tahu aku judul lagu atau link-nya dulu ya!", None
 
+        base = " ".join(p for p in (intent.artist, intent.track) if p) or intent.fallback_query
+        if base and not any(sq.startswith("scsearch:") for sq in search_queries):
+            search_queries.append(f"scsearch:{base}")
+
         found_playables: list[wavelink.Playable] = []
         for sq in search_queries:
             try:
@@ -919,7 +1138,7 @@ class MusicCog(commands.Cog):
                 logger.debug("Pencarian `%s` gagal: %s", sq, exc)
 
         if not found_playables:
-            return f"Maaf, aku belum ketemu lagu untuk `{query}` di YouTube Music, Spotify, maupun YouTube.", None
+            return f"Maaf, aku belum ketemu lagu untuk `{query}` di YouTube Music, YouTube, maupun SoundCloud.", None
 
         candidates = [
             MusicCandidate(
