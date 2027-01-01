@@ -39,54 +39,45 @@ MAX_RESUME_AGE_SECONDS = 600.0  # Auto-resume only if bot was down < 10 minutes
 VOICE_CONNECT_TIMEOUT_SECONDS = 25.0
 FALLBACK_TTL_SECONDS = 300.0
 _YT_MIX_ID_RE = re.compile(r"^RD(?:AMVM|CLAK5uy_|MM|EM)?([A-Za-z0-9_-]{11})$")
-_NOISE_TAG_RE = re.compile(
-    r"[\(\[\【]\s*(?:full(?:\s+ver(?:sion)?)?|official\s*(?:music\s*)?video|mv|audio|lyrics?|color\s*coded\s*lyrics?|hd|4k)\s*[\)\]\】]",
+_NOISY_TITLE_TAG_RE = re.compile(
+    r"\s*[\(\[【「]\s*(?:full(?:\s+ver\.?)?|official\s*(?:music\s*)?(?:video|mv|pv|audio|lyric(?:s)?)|"
+    r"m/?v|p/?v|hd|hq|4k|lyrics?|color\s*coded|sub\s*\w+|audio)\s*[\)\]】」]",
     re.IGNORECASE,
 )
 
 
-def classify_track_exception(err_text: str) -> tuple[str, str]:
-    """Classify a Lavalink TrackException message into (category, user_hint)."""
+def _clean_author(author: str) -> str:
+    return re.sub(r"\s*-\s*topic\s*$", "", (author or "").strip(), flags=re.IGNORECASE).strip()
+
+
+def clean_fallback_title(title: str) -> str:
+    """Strip bracketed noise like '(full)' or '[Official MV]' while keeping core song title/Japanese text."""
+    cleaned = _NOISY_TITLE_TAG_RE.sub("", (title or "").strip())
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -|/")
+    return cleaned or (title or "").strip()
+
+
+def classify_track_exception(err_text: str) -> str:
+    """Classify Lavalink TrackException root cause so fallback & user hints are accurate."""
     lower = (err_text or "").lower()
     if any(
         k in lower
         for k in (
             "not made this video available in your country",
             "available in your country",
-            "geo",
-            "country",
-            "region",
+            "geo-restricted",
+            "country restriction",
+            "blocked it in your country",
         )
     ):
-        return (
-            "geo_blocked",
-            "Video ini diblokir wilayah (*geo-block*) oleh uploader untuk region server VM (US), "
-            "bukan masalah login/OAuth. Coba link SoundCloud atau versi upload/cover lain yang tersedia global.",
-        )
-    if any(k in lower for k in ("scriptextractionexception", "must find sig function", "cipher")):
-        return (
-            "yt_cipher",
-            "YouTube sedang mengubah script player-nya sementara. Coba link SoundCloud atau tunggu update `youtube-plugin`.",
-        )
-    if any(k in lower for k in ("not a bot", "requires login", "sign in", "age-restricted", "confirm your age")):
-        return (
-            "yt_auth",
-            "IP server GCP sedang diminta login/verifikasi bot oleh YouTube. "
-            "Coba link SoundCloud dulu, atau aktifkan blok `oauth` (pakai akun Google cadangan) di `lavalink/application.yml`.",
-        )
-    return (
-        "generic",
-        "Coba lagu lain atau pakai link SoundCloud kalau sumber audio utamanya sedang bermasalah.",
-    )
-
-
-def _clean_author_name(author: str) -> str:
-    return re.sub(r"\s*-\s*topic\s*$", "", (author or "").strip(), flags=re.IGNORECASE).strip()
-
-
-def _clean_search_title(title: str) -> str:
-    cleaned = _NOISE_TAG_RE.sub(" ", (title or "").strip())
-    return re.sub(r"\s+", " ", cleaned).strip()
+        return "geo_blocked"
+    if any(k in lower for k in ("must find sig function", "scriptextractionexception", "cipher")):
+        return "cipher_error"
+    if any(k in lower for k in ("not a bot", "requires login", "sign in to confirm", "confirm you're not a bot")):
+        return "bot_check"
+    if any(k in lower for k in ("age-restricted", "age restricted", "private video", "members-only", "unplayable")):
+        return "age_or_private"
+    return "other"
 
 
 class YumePlayer(wavelink.Player):
@@ -186,7 +177,6 @@ class YumePlayer(wavelink.Player):
             await self.disconnect()
         except Exception:
             pass
-        # Unblock connect() immediately instead of waiting 25-30s for ChannelTimeoutException
         self._connection_event.set()
 
 
@@ -269,6 +259,8 @@ class MusicCog(commands.Cog):
         self._leave_tasks: dict[int, asyncio.Task[None]] = {}
         self._leave_reasons: dict[int, str] = {}
         self._fallback_tried: dict[tuple[int, str], float] = {}
+        self._failed_identifiers: dict[int, dict[str, float]] = {}
+        self._active_fallback_hops: dict[tuple[int, str], int] = {}
         self.alone_timeout_seconds = alone_timeout_seconds
         self.idle_timeout_seconds = idle_timeout_seconds
         self.state_path = Path(state_path) if state_path is not None else _default_state_path(bot)
@@ -288,147 +280,172 @@ class MusicCog(commands.Cog):
                 task.cancel()
         self._leave_tasks.clear()
         self._leave_reasons.clear()
-        self._fallback_tried.clear()
+
+    def _prune_fallback_state(self) -> None:
+        now = time.monotonic()
+        for k in [k for k, ts in self._fallback_tried.items() if now - ts > FALLBACK_TTL_SECONDS]:
+            self._fallback_tried.pop(k, None)
+        for gid in list(self._failed_identifiers.keys()):
+            id_map = self._failed_identifiers[gid]
+            for ident in [i for i, ts in id_map.items() if now - ts > FALLBACK_TTL_SECONDS]:
+                id_map.pop(ident, None)
+            if not id_map:
+                self._failed_identifiers.pop(gid, None)
 
     def _clear_guild_fallbacks(self, guild_id: int) -> None:
-        stale = [key for key in self._fallback_tried if key[0] == guild_id]
-        for key in stale:
+        for key in [k for k in self._fallback_tried if k[0] == guild_id]:
             self._fallback_tried.pop(key, None)
+        for key in [k for k in self._active_fallback_hops if k[0] == guild_id]:
+            self._active_fallback_hops.pop(key, None)
+        self._failed_identifiers.pop(guild_id, None)
 
     def _mark_fallback_attempted(self, guild_id: int, track_key: str) -> bool:
-        """Return True if fallback has not yet been tried for this track recently, and mark it tried."""
-        now = time.monotonic()
-        expired = [k for k, ts in self._fallback_tried.items() if now - ts > FALLBACK_TTL_SECONDS]
-        for k in expired:
-            self._fallback_tried.pop(k, None)
-
-        norm = track_key.lower().strip()[:160]
-        if not norm:
-            return False
-        key = (guild_id, norm)
+        """Return True if fallback has not yet been attempted for this track recently, and mark it tried."""
+        self._prune_fallback_state()
+        key = (guild_id, track_key.lower().strip()[:160])
         if key in self._fallback_tried:
             return False
-        self._fallback_tried[key] = now
+        self._fallback_tried[key] = time.monotonic()
         return True
 
-    def _has_failed_recently(self, guild_id: int, identifier: str) -> bool:
-        if not identifier:
-            return False
-        return (guild_id, identifier.lower().strip()[:160]) in self._fallback_tried
+    def _record_failed_identifier(self, guild_id: int, identifier: str) -> None:
+        ident = (identifier or "").strip()
+        if not ident:
+            return
+        self._failed_identifiers.setdefault(guild_id, {})[ident] = time.monotonic()
 
-    async def _search_fallback_candidates(self, query: str) -> list[wavelink.Playable]:
-        try:
-            res = await wavelink.Playable.search(query, source=None)
-            if isinstance(res, wavelink.Playlist):
-                return list(res.tracks[:8])
-            if res:
-                return list(res[:8])
-        except Exception as exc:
-            logger.debug("Fallback search '%s' gagal: %s", query[:80], exc)
+    def _get_failed_identifiers(self, guild_id: int) -> set[str]:
+        self._prune_fallback_state()
+        return set(self._failed_identifiers.get(guild_id, {}).keys())
+
+    async def _search_fallback_candidates(
+        self,
+        queries: list[str],
+        *,
+        exclude_ids: set[str],
+        min_length_ms: int = 0,
+    ) -> list[wavelink.Playable]:
+        for sq in queries:
+            try:
+                res = await wavelink.Playable.search(sq, source=None)
+                items: list[wavelink.Playable] = []
+                if isinstance(res, wavelink.Playlist):
+                    items = list(res.tracks[:10])
+                elif res:
+                    items = list(res[:10])
+                filtered = [
+                    t
+                    for t in items
+                    if (getattr(t, "identifier", "") or "") not in exclude_ids
+                    and (min_length_ms <= 0 or int(getattr(t, "length", 0) or 0) >= min_length_ms)
+                ]
+                if filtered:
+                    return filtered
+            except Exception as exc:
+                logger.debug("Fallback search '%s' gagal: %s", sq, exc)
         return []
 
-    async def _try_fallback_track(
+    async def _try_track_fallback(
         self,
         player: wavelink.Player,
-        failed_track: Any,
+        failed_track: wavelink.Playable,
         *,
-        category: str,
-    ) -> tuple[Any, str] | None:
-        """Attempt automatic fallback (SoundCloud full track first, then alternate YouTube upload for geo-block)."""
-        guild = getattr(player, "guild", None)
-        if guild is None or not is_youtube_track(failed_track):
-            return None
+        err_kind: str,
+    ) -> tuple[wavelink.Playable | None, str]:
+        """Automatically recover from geo-blocked / cipher-broken / bot-checked YouTube tracks.
 
-        vc_channel = getattr(player, "channel", None)
-        if vc_channel is not None and count_human_members(vc_channel) == 0:
-            return None
+        - For geo-blocked / age-restricted tracks: tries an alternate YouTube upload first (different video ID),
+          then SoundCloud (and if the alternate YouTube upload also fails, hop #2 falls back directly to SoundCloud).
+        - For YouTube bot-check / JS cipher errors: skips YouTube and goes straight to SoundCloud.
+        """
+        guild = player.guild
+        if guild is None or not is_youtube_track(failed_track):
+            return None, ""
+        if player.channel is not None and count_human_members(player.channel) == 0:
+            return None, ""
 
         failed_id = str(getattr(failed_track, "identifier", "") or "").strip()
-        raw_title = str(getattr(failed_track, "title", "") or "").strip()
-        clean_title = _clean_search_title(raw_title) or raw_title
-        clean_author = _clean_author_name(str(getattr(failed_track, "author", "") or ""))
-        orig_len_ms = int(getattr(failed_track, "length", 0) or 0)
+        track_key = failed_id or getattr(failed_track, "title", "") or getattr(failed_track, "uri", "") or ""
+        if not track_key or not self._mark_fallback_attempted(guild.id, track_key):
+            return None, ""
 
-        track_key = failed_id or raw_title or str(getattr(failed_track, "uri", "") or "")
-        if not self._mark_fallback_attempted(guild.id, track_key):
-            return None
+        self._record_failed_identifier(guild.id, failed_id)
+        hop_count = self._active_fallback_hops.pop((guild.id, failed_id), 0)
+        if hop_count >= 2:
+            return None, ""
 
-        base_query = (
+        clean_title = clean_fallback_title(getattr(failed_track, "title", "") or "")
+        clean_author = _clean_author(getattr(failed_track, "author", "") or "")
+        if not clean_title:
+            return None, ""
+
+        base_with_author = (
             f"{clean_title} {clean_author}".strip()
-            if (clean_title and clean_author and clean_author.lower() not in clean_title.lower())
+            if (clean_author and clean_author.lower() not in clean_title.lower())
             else clean_title
         )
-        if not base_query:
-            return None
 
-        intent = MusicIntent(artist=clean_author, track=clean_title, fallback_query=base_query)
+        # Avoid SoundCloud 30-second previews when replacing a full-length song
+        orig_len = int(getattr(failed_track, "length", 0) or 0)
+        min_sc_length = 45_000 if orig_len >= 90_000 else 0
+        exclude_ids = self._get_failed_identifiers(guild.id)
 
-        def _pick_best(tracks: list[Any], *, avoid_short_preview: bool, exclude_yt_id: str = "") -> Any | None:
-            filtered: list[Any] = []
-            for t in tracks:
-                tid = str(getattr(t, "identifier", "") or "").strip()
-                if exclude_yt_id and tid == exclude_yt_id:
-                    continue
-                if tid and self._has_failed_recently(guild.id, tid):
-                    continue
-                t_len = int(getattr(t, "length", 0) or 0)
-                # Skip SoundCloud 30-second Go+ previews when the original song is a full-length track
-                if avoid_short_preview and orig_len_ms >= 90_000 and 0 < t_len <= 45_000:
-                    continue
-                filtered.append(t)
+        sc_queries: list[str] = [f"scsearch:{base_with_author}"]
+        if clean_title != base_with_author:
+            sc_queries.append(f"scsearch:{clean_title}")
 
-            if not filtered:
-                return None
+        yt_alt_queries: list[str] = [f"ytmsearch:{base_with_author}", f"ytsearch:{base_with_author}"]
+        if clean_title != base_with_author:
+            yt_alt_queries.append(f"ytsearch:{clean_title}")
+
+        # Build strategy plan: (label, queries, min_length_ms, min_score)
+        plans: list[tuple[str, list[str], int, float]] = []
+        if err_kind in {"geo_blocked", "age_or_private"} and hop_count == 0:
+            plans.append(("YouTube alternatif", yt_alt_queries, 0, 0.35))
+            plans.append(("SoundCloud", sc_queries, min_sc_length, 0.32))
+        else:
+            plans.append(("SoundCloud", sc_queries, min_sc_length, 0.32))
+
+        intent = MusicIntent(artist=clean_author, track=clean_title, fallback_query=clean_title)
+
+        for label, queries, min_len, min_score in plans:
+            found = await self._search_fallback_candidates(
+                queries,
+                exclude_ids=exclude_ids,
+                min_length_ms=min_len,
+            )
+            if not found:
+                continue
 
             candidates = [
                 MusicCandidate(
-                    title=str(getattr(t, "title", "") or ""),
-                    author=str(getattr(t, "author", "") or ""),
-                    uri=str(getattr(t, "uri", "") or ""),
-                    length_ms=int(getattr(t, "length", 0) or 0),
-                    source=str(getattr(t, "source", "") or ""),
+                    title=t.title,
+                    author=t.author,
+                    uri=t.uri or "",
+                    length_ms=t.length,
+                    source=str(t.source),
                     raw=t,
                 )
-                for t in filtered
+                for t in found
             ]
             ranked = rank_candidates(candidates, intent, original_query=clean_title)
             best_cand, best_score = ranked[0]
-            if best_score < 0.35:
-                return None
-            return best_cand.raw
+            if best_score < min_score or not isinstance(best_cand.raw, wavelink.Playable):
+                continue
 
-        # 1. Try SoundCloud first (immune to YouTube geo-block & YouTube IP bot-check)
-        sc_queries = [f"scsearch:{base_query}"]
-        if clean_title != base_query:
-            sc_queries.append(f"scsearch:{clean_title}")
-        for sq in sc_queries:
-            found = await self._search_fallback_candidates(sq)
-            chosen = _pick_best(found, avoid_short_preview=True)
-            if chosen is not None:
-                chosen_id = str(getattr(chosen, "identifier", "") or getattr(chosen, "uri", "") or "")
-                if chosen_id:
-                    self._mark_fallback_attempted(guild.id, chosen_id)
-                await player.play(chosen, replace=True)
-                self.save_all_playback_states(preserve_existing_on_empty=True)
-                return chosen, "SoundCloud"
+            if player.channel is not None and count_human_members(player.channel) == 0:
+                return None, ""
 
-        # 2. For geo-blocked YouTube videos, also try an alternate YouTube upload (different video ID)
-        if category == "geo_blocked":
-            yt_queries = [f"ytsearch:{base_query}"]
-            if clean_title != base_query:
-                yt_queries.append(f"ytsearch:{clean_title}")
-            for yq in yt_queries:
-                found = await self._search_fallback_candidates(yq)
-                chosen = _pick_best(found, avoid_short_preview=False, exclude_yt_id=failed_id)
-                if chosen is not None:
-                    chosen_id = str(getattr(chosen, "identifier", "") or "")
-                    if chosen_id:
-                        self._mark_fallback_attempted(guild.id, chosen_id)
-                    await player.play(chosen, replace=True)
-                    self.save_all_playback_states(preserve_existing_on_empty=True)
-                    return chosen, "YouTube alternatif"
+            chosen: wavelink.Playable = best_cand.raw
+            chosen_id = str(getattr(chosen, "identifier", "") or "").strip()
+            if chosen_id:
+                self._active_fallback_hops[(guild.id, chosen_id)] = hop_count + 1
 
-        return None
+            await player.play(chosen, replace=True)
+            self.save_all_playback_states(preserve_existing_on_empty=True)
+            return chosen, label
+
+        return None, ""
 
     def prepare_shutdown_snapshot(self) -> None:
         """Called by ProactiveBot.close() BEFORE voice clients disconnect so exact ms position is saved."""
@@ -910,6 +927,7 @@ class MusicCog(commands.Cog):
         if player is None or player.guild is None:
             return
 
+        guild = player.guild
         exc_info = payload.exception
         if isinstance(exc_info, dict):
             err_msg = exc_info.get("message") or exc_info.get("cause") or str(exc_info)
@@ -917,55 +935,86 @@ class MusicCog(commands.Cog):
             err_msg = getattr(exc_info, "message", None) or str(exc_info)
 
         err_text = str(err_msg)
-        category, hint = classify_track_exception(err_text)
+        err_kind = classify_track_exception(err_text)
         logger.error(
             "TrackException (%s) di guild %s untuk '%s': %s",
-            category,
-            player.guild.id,
+            err_kind,
+            guild.id,
             payload.track.title,
-            err_text,
+            err_text[:300],
         )
-        channel = self._text_channels.get(player.guild.id) or player.channel
+        channel = self._text_channels.get(guild.id) or player.channel
 
-        if count_human_members(getattr(player, "channel", None)) == 0:
-            self._schedule_auto_leave(player.guild, delay=self.alone_timeout_seconds, reason="alone")
+        if player.channel is not None and count_human_members(player.channel) == 0:
+            await self._disconnect_and_cleanup(guild)
             return
 
-        # Automatic fallback to SoundCloud (or alternate YouTube upload when geo-blocked)
-        fallback_result = await self._try_fallback_track(player, payload.track, category=category)
-        if fallback_result is not None:
-            fb_track, source_label = fallback_result
-            if self._leave_reasons.get(player.guild.id) == "idle":
-                self._cancel_leave_task(player.guild.id)
+        # Automatic fallback to alternate YouTube upload / SoundCloud
+        replacement, source_label = await self._try_track_fallback(
+            player,
+            payload.track,
+            err_kind=err_kind,
+        )
+        if replacement is not None:
+            if self._leave_reasons.get(guild.id) == "idle":
+                self._cancel_leave_task(guild.id)
             if channel is not None:
-                reason_note = (
-                    "diblokir wilayah (*geo-block*) di region server VM"
-                    if category == "geo_blocked"
-                    else "gagal diputar dari YouTube"
-                )
+                reason_phrase = {
+                    "geo_blocked": "dibatasi wilayah (*region-locked* di IP server GCP US)",
+                    "cipher_error": "kendala skrip pemutar YouTube",
+                    "bot_check": "diminta verifikasi bot YouTube di IP server",
+                    "age_or_private": "dibatasi usia/privat di YouTube",
+                }.get(err_kind, "gagal diputar dari YouTube")
                 try:
                     await channel.send(
-                        f"**{payload.track.title}** {reason_note}, jadi aku alihkan otomatis ke **{source_label}**:\n"
-                        f"**{fb_track.title}** — {fb_track.author} (`{format_duration(fb_track.length)}`)"
+                        f"Video **{payload.track.title}** {reason_phrase}, jadi aku otomatis putar lewat "
+                        f"**{source_label}** ya: **{replacement.title}** — {replacement.author} "
+                        f"(`{format_duration(replacement.length)}`)"
                     )
                 except discord.HTTPException:
                     pass
             return
 
         if channel is not None:
-            queue_note = "\n*(Aku lanjut ke lagu berikutnya di antrean ya.)*" if not player.queue.is_empty else ""
+            hint_map = {
+                "geo_blocked": (
+                    "Video YouTube ini dibatasi wilayah (*region-locked*) untuk lokasi IP server GCP (US), "
+                    "dan aku belum nemu versi penggantinya di YouTube alternatif maupun SoundCloud. "
+                    "Coba kirim link upload lain atau link SoundCloud ya!"
+                ),
+                "cipher_error": (
+                    "YouTube baru mengubah skrip pemutar JS-nya (`youtube-plugin`), dan versi pengganti di SoundCloud "
+                    "belum ketemu. Coba link SoundCloud atau lagu lain dulu ya."
+                ),
+                "bot_check": (
+                    "IP server GCP sedang diminta login/verifikasi bot oleh YouTube, dan pengganti di SoundCloud "
+                    "belum ketemu. Coba link SoundCloud dulu, atau aktifkan blok `oauth` (akun Google cadangan) "
+                    "di `lavalink/application.yml`."
+                ),
+                "age_or_private": (
+                    "Video YouTube ini dibatasi usia atau bersifat privat, dan versi penggantinya belum ketemu. "
+                    "Coba versi upload lain atau link SoundCloud ya."
+                ),
+            }
+            hint = hint_map.get(
+                err_kind,
+                "Coba lagu lain atau pakai link SoundCloud kalau YouTube lagi bermasalah.",
+            )
+            short_reason = err_text.strip().splitlines()[0][:200] if err_text.strip() else "Sumber audio gagal dimuat"
             try:
                 await channel.send(
                     f"Maaf ya, gagal memutar **{payload.track.title}** dari sumber audio.\n"
-                    f"Alasan: `{err_text[:220]}`\n"
-                    f"{hint}{queue_note}"
+                    f"Alasan: `{short_reason}`\n"
+                    f"{hint}"
                 )
             except discord.HTTPException:
                 pass
 
-        if player.queue.is_empty and not player.playing:
-            self.clear_guild_playback_state(player.guild.id)
-            self._schedule_auto_leave(player.guild, delay=self.idle_timeout_seconds, reason="idle")
+        if count_human_members(getattr(player, "channel", None)) == 0:
+            self._schedule_auto_leave(guild, delay=self.alone_timeout_seconds, reason="alone")
+        elif player.queue.is_empty and not player.playing:
+            self.clear_guild_playback_state(guild.id)
+            self._schedule_auto_leave(guild, delay=self.idle_timeout_seconds, reason="idle")
 
     @commands.Cog.listener()
     async def on_wavelink_track_stuck(self, payload: wavelink.TrackStuckEventPayload) -> None:
@@ -1120,9 +1169,10 @@ class MusicCog(commands.Cog):
         if not search_queries:
             return "Kasih tahu aku judul lagu atau link-nya dulu ya!", None
 
-        base = " ".join(p for p in (intent.artist, intent.track) if p) or intent.fallback_query
-        if base and not any(sq.startswith("scsearch:") for sq in search_queries):
-            search_queries.append(f"scsearch:{base}")
+        # Always keep SoundCloud as final fallback if YouTube/YouTube Music search yields nothing
+        base_q = " ".join(p for p in (intent.artist, intent.track) if p) or intent.fallback_query
+        if base_q and not any(sq.startswith("scsearch:") for sq in search_queries):
+            search_queries.append(f"scsearch:{base_q}")
 
         found_playables: list[wavelink.Playable] = []
         for sq in search_queries:

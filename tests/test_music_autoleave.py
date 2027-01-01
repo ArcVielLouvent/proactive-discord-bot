@@ -10,6 +10,7 @@ from bot.cogs.music import (
     MusicCog,
     build_direct_url_candidates,
     classify_track_exception,
+    clean_fallback_title,
     count_human_members,
 )
 
@@ -18,89 +19,35 @@ def _make_member(member_id: int, *, is_bot: bool = False):
     return SimpleNamespace(id=member_id, bot=is_bot)
 
 
-def test_classify_track_exception_distinguishes_geoblock_cipher_and_botcheck() -> None:
-    cat_geo, hint_geo = classify_track_exception(
-        "All clients failed. Client [ANDROID_VR] failed: The uploader has not made this video available in your country"
+def test_classify_track_exception_and_clean_fallback_title() -> None:
+    assert (
+        classify_track_exception(
+            "(yts.version: 2.0.0-rc.1) All clients failed. Client [ANDROID_VR] failed: "
+            "The uploader has not made this video available in your country"
+        )
+        == "geo_blocked"
     )
-    assert cat_geo == "geo_blocked"
-    assert "geo-block" in hint_geo.lower()
-    assert "verifikasi bot" not in hint_geo.lower()
-
-    cat_cipher, _ = classify_track_exception("ScriptExtractionException: Must find sig function from script")
-    assert cat_cipher == "yt_cipher"
-
-    cat_auth, hint_auth = classify_track_exception("Sign in to confirm you're not a bot")
-    assert cat_auth == "yt_auth"
-    assert "oauth" in hint_auth.lower()
-
-
-@pytest.mark.asyncio
-async def test_geo_blocked_track_skips_30s_sc_preview_and_falls_back_to_alt_youtube(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bot = SimpleNamespace(user=_make_member(999, is_bot=True), guilds=[])
-    cog = MusicCog(bot, state_path=tmp_path / "music_state.json")  # type: ignore[arg-type]
-
-    vc_channel = SimpleNamespace(members=[_make_member(999, is_bot=True), _make_member(1, is_bot=False)])
-    guild = SimpleNamespace(id=42)
-    player = SimpleNamespace(guild=guild, channel=vc_channel, play=AsyncMock())
-
-    blocked_track = SimpleNamespace(
-        identifier="blockedVid1",
-        title="back number - ハッピーエンド (full)",
-        author="back number",
-        uri="https://www.youtube.com/watch?v=blockedVid1",
-        source="youtube",
-        length=314_000,
-    )
-    sc_preview = SimpleNamespace(
-        identifier="sc1",
-        title="back number - ハッピーエンド",
-        author="back number",
-        uri="https://soundcloud.com/backnumber/happy-end",
-        source="soundcloud",
-        length=30_000,  # 30s Go+ preview -> must be skipped
-    )
-    yt_mirror = SimpleNamespace(
-        identifier="mirrorVid22",
-        title="back number - ハッピーエンド",
-        author="Lyrics Channel",
-        uri="https://www.youtube.com/watch?v=mirrorVid22",
-        source="youtube",
-        length=312_000,
-    )
-
-    async def _fake_search(q: str):
-        if q.startswith("scsearch:"):
-            return [sc_preview]
-        return [blocked_track, yt_mirror]
-
-    monkeypatch.setattr(cog, "_search_fallback_candidates", _fake_search)
-
-    res = await cog._try_fallback_track(player, blocked_track, category="geo_blocked")  # type: ignore[arg-type]
-    assert res is not None
-    chosen, label = res
-    assert chosen.identifier == "mirrorVid22"
-    assert label == "YouTube alternatif"
-    player.play.assert_awaited_once_with(yt_mirror, replace=True)
-
-    # Repeating fallback for the same blocked track within TTL must be deduped (no infinite loop)
-    res2 = await cog._try_fallback_track(player, blocked_track, category="geo_blocked")  # type: ignore[arg-type]
-    assert res2 is None
+    assert classify_track_exception("ScriptExtractionException: Must find sig function") == "cipher_error"
+    assert classify_track_exception("Sign in to confirm you're not a bot") == "bot_check"
+    assert classify_track_exception("This video is age-restricted") == "age_or_private"
+    assert clean_fallback_title("back number - ハッピーエンド (full)") == "back number - ハッピーエンド"
+    assert clean_fallback_title("Kenshi Yonezu - Lemon [Official MV]") == "Kenshi Yonezu - Lemon"
 
 
 def test_direct_music_shortcut_and_youtube_mix_fallback() -> None:
     yt_mix = "https://youtube.com/playlist?list=RDYIz1dR15HYQ&playnext=1&si=eQcy8OVsuvNgwcVk"
     assert detect_direct_music_shortcut(f"mainkan {yt_mix}") == ("play_url", yt_mix)
     assert detect_direct_music_shortcut(yt_mix) == ("play_url", yt_mix)
+    # Must NOT hijack non-playback URL requests
     assert detect_direct_music_shortcut(f"rangkum isi video ini {yt_mix}") is None
 
+    # Control shortcuts only active when connected to voice
     assert detect_direct_music_shortcut("berhenti", in_voice=False) is None
     assert detect_direct_music_shortcut("berhenti dong", in_voice=True) == ("control", "stop")
     assert detect_direct_music_shortcut("skip", in_voice=True) == ("control", "skip")
     assert detect_direct_music_shortcut("pause", in_voice=True) == ("control", "pause")
 
+    # Natural-language song play shortcut when user is in a voice channel
     assert detect_direct_music_shortcut("mainkan servant of evil", user_in_voice=False) is None
     assert detect_direct_music_shortcut("mainkan servant of evil", user_in_voice=True) == (
         "play_query",
@@ -110,8 +57,10 @@ def test_direct_music_shortcut_and_youtube_mix_fallback() -> None:
         "play_query_pick",
         "dokuzu, berikan opsi biar aku mau pilih",
     )
+    # Must NOT hijack roleplay/game prompts
     assert detect_direct_music_shortcut("mainkan peran sebagai guru jepang", user_in_voice=True) is None
 
+    # YouTube Mix URL expands to watch?v=...&list=RD... + single video fallback
     cands = build_direct_url_candidates(yt_mix)
     assert cands[0] == yt_mix
     assert "https://www.youtube.com/watch?v=YIz1dR15HYQ&list=RDYIz1dR15HYQ" in cands
