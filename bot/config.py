@@ -100,6 +100,9 @@ class Settings:
     rag_db_path: str = "data/yume_memory.db"
     rag_retention_days: int = 30
     tz_offset_hours: int = 7
+    # Scoped local Artifact Bucket (stores uploaded & generated files per chat with automatic quota eviction)
+    artifact_bucket_dir: str = "data/artifacts"
+    artifact_bucket_max_mb: int = 250
     # WhatsApp Baileys Bridge (runs concurrently with Discord; proactive disabled on WA)
     wa_enabled: bool = True
     wa_bridge_port: int = 8765
@@ -156,6 +159,8 @@ class Settings:
             rag_db_path=os.getenv("RAG_DB_PATH", "data/yume_memory.db").strip() or "data/yume_memory.db",
             rag_retention_days=max(1, _parse_int(os.getenv("RAG_RETENTION_DAYS"), 30)),
             tz_offset_hours=_parse_int(os.getenv("TZ_OFFSET_HOURS"), 7),
+            artifact_bucket_dir=os.getenv("ARTIFACT_BUCKET_DIR", "data/artifacts").strip() or "data/artifacts",
+            artifact_bucket_max_mb=max(0, min(4096, _parse_int(os.getenv("ARTIFACT_BUCKET_MAX_MB"), 250))),
             wa_enabled=_parse_bool(os.getenv("WA_ENABLED"), True),
             wa_bridge_port=_parse_int(os.getenv("WA_BRIDGE_PORT"), 8765),
             wa_bridge_secret=os.getenv("WA_BRIDGE_SECRET", "yume-local-bridge").strip() or "yume-local-bridge",

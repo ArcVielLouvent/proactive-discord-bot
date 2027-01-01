@@ -8,12 +8,14 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from bot.services.doc_reader import DocumentChunk
 
 logger = logging.getLogger(__name__)
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_\u3040-\u30ff\u4e00-\u9fff]+")
+_URL_RE = re.compile(r"https?://[^\s<>()\"'\]]+", re.IGNORECASE)
 
 _STOPWORDS = {
     "yang",
@@ -94,6 +96,35 @@ class RetrievedChunk:
     score: float
 
 
+@dataclass(frozen=True)
+class SavedLink:
+    id: int
+    platform: str
+    scope_id: str
+    url: str
+    domain: str
+    label: str
+    sender_name: str
+    external_id: str
+    created_at: float
+
+
+@dataclass(frozen=True)
+class StoredArtifact:
+    id: int
+    platform: str
+    scope_id: str
+    filename: str
+    file_type: str
+    mime_type: str
+    size_bytes: int
+    storage_rel_path: str
+    source_type: str
+    uploaded_by: str
+    external_id: str
+    created_at: float
+
+
 def make_discord_scope(guild_id: int | None, channel_id: int) -> str:
     if guild_id:
         return f"discord:{guild_id}:{channel_id}"
@@ -113,6 +144,49 @@ def platform_for_scope(scope_id: str) -> str:
     if cleaned.startswith("wa:"):
         return "whatsapp"
     raise ValueError(f"Format scope_id tidak valid (harus diawali 'discord:' atau 'wa:'): {scope_id!r}")
+
+
+def _derive_link_label(url: str, message_text: str) -> str:
+    """Extract a readable label from URL path (e.g. Figma design title) and surrounding message text."""
+    parsed = urlparse(url)
+    path_segments = [unquote(seg) for seg in parsed.path.split("/") if seg.strip()]
+    slug_label = ""
+    # Figma URLs look like /design/<key>/<Readable-Title> or /proto/<key>/<Readable-Title>
+    if "figma.com" in (parsed.hostname or "").lower() and len(path_segments) >= 3:
+        slug_label = re.sub(r"[-_]+", " ", path_segments[2]).strip()
+    elif path_segments:
+        last_seg = path_segments[-1]
+        if len(last_seg) >= 4 and not re.fullmatch(r"[0-9a-fA-F-]{8,}", last_seg):
+            slug_label = re.sub(r"[-_]+", " ", last_seg).strip()
+
+    # Strip all URLs from message_text to capture user notes like "9" or "P07 IA"
+    note_text = _URL_RE.sub(" ", message_text or "")
+    note_text = re.sub(r"\s+", " ", note_text).strip()[:100]
+
+    parts = [p for p in (slug_label[:90], note_text[:80]) if p and p.lower() not in {"yaudh", "cobain", "kirim aja nie"}]
+    if parts:
+        combined = " — ".join(dict.fromkeys(parts))
+        return combined[:150]
+    return (parsed.hostname or "link")[:120]
+
+
+def extract_urls_from_text(text: str) -> list[tuple[str, str, str]]:
+    """Return unique list of (url, domain, derived_label) found in text."""
+    if not text:
+        return []
+    found: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for match in _URL_RE.finditer(text):
+        raw_url = match.group(0).rstrip(".,;:!?)")
+        if not raw_url.startswith(("http://", "https://")) or raw_url in seen:
+            continue
+        parsed = urlparse(raw_url)
+        domain = (parsed.hostname or "").lower().removeprefix("www.")
+        if not domain:
+            continue
+        seen.add(raw_url)
+        found.append((raw_url, domain, _derive_link_label(raw_url, text)))
+    return found
 
 
 def _build_fts_query(raw_query: str, *, max_terms: int = 8) -> str:
@@ -150,7 +224,7 @@ def _format_local_ts(ts: float, tz_offset_hours: int = 7) -> str:
 
 
 class RAGMemoryStore:
-    """Lightweight, strictly-isolated SQLite + FTS5 (BM25) RAG store for Discord & WhatsApp.
+    """Lightweight, strictly-isolated SQLite + FTS5 (BM25) store for messages, documents, links, and artifacts.
 
     Privacy guarantees enforced at the DB query layer:
     - Every query requires BOTH `platform` (derived from scope prefix) and exact `scope_id`.
@@ -277,6 +351,40 @@ class RAGMemoryStore:
                     INSERT INTO document_chunks_fts(document_chunks_fts, rowid, content, filename, section_label)
                     VALUES ('delete', old.id, old.content, old.filename, old.section_label);
                 END;
+
+                CREATE TABLE IF NOT EXISTS saved_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    external_id TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    UNIQUE(scope_id, url)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_saved_links_scope_time
+                    ON saved_links(scope_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    file_type TEXT NOT NULL DEFAULT '',
+                    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    storage_rel_path TEXT NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'upload',
+                    uploaded_by TEXT NOT NULL DEFAULT '',
+                    external_id TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_artifacts_scope_time
+                    ON artifacts(scope_id, created_at DESC);
                 """
             )
             self._conn.commit()
@@ -337,11 +445,325 @@ class RAGMemoryStore:
                         ts,
                     ),
                 )
+                row_id = cur.lastrowid if cur.rowcount > 0 else None
+
+                # Automatically extract & catalog every URL shared by users in this scope
+                if not is_bot:
+                    urls = extract_urls_from_text(cleaned)
+                    for url, domain, label in urls:
+                        self._conn.execute(
+                            """
+                            INSERT INTO saved_links
+                                (platform, scope_id, url, domain, label, sender_name, external_id, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(scope_id, url) DO UPDATE SET
+                                label = CASE WHEN length(excluded.label) > length(saved_links.label) THEN excluded.label ELSE saved_links.label END,
+                                sender_name = excluded.sender_name,
+                                external_id = CASE WHEN excluded.external_id != '' THEN excluded.external_id ELSE saved_links.external_id END,
+                                created_at = excluded.created_at
+                            """,
+                            (
+                                expected_platform,
+                                scope_id,
+                                url[:1000],
+                                domain[:120],
+                                label[:200],
+                                (author_name or "User")[:100],
+                                (external_id or "")[:120],
+                                ts,
+                            ),
+                        )
+
                 self._conn.commit()
-                return cur.lastrowid if cur.rowcount > 0 else None
+                return row_id
             except sqlite3.Error as exc:
                 logger.warning("Gagal menyimpan pesan ke RAG DB: %s", exc)
                 return None
+
+    def delete_message_by_external_id(self, scope_id: str, external_id: str) -> list[str]:
+        """Remove a revoked/deleted message, its links, and return any artifact rel-paths to unlink from disk."""
+        clean_ext = (external_id or "").strip()
+        if not clean_ext:
+            return []
+        platform = platform_for_scope(scope_id)
+        removed_paths: list[str] = []
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM messages WHERE platform = ? AND scope_id = ? AND external_id = ?",
+                (platform, scope_id, clean_ext),
+            )
+            self._conn.execute(
+                "DELETE FROM saved_links WHERE platform = ? AND scope_id = ? AND external_id = ?",
+                (platform, scope_id, clean_ext),
+            )
+            rows = self._conn.execute(
+                "SELECT id, storage_rel_path, filename FROM artifacts WHERE platform = ? AND scope_id = ? AND external_id = ?",
+                (platform, scope_id, clean_ext),
+            ).fetchall()
+            for r in rows:
+                removed_paths.append(str(r["storage_rel_path"]))
+                self._conn.execute("DELETE FROM artifacts WHERE id = ?", (int(r["id"]),))
+                self._conn.execute(
+                    "DELETE FROM documents WHERE platform = ? AND scope_id = ? AND lower(filename) = lower(?)",
+                    (platform, scope_id, str(r["filename"])),
+                )
+            self._conn.commit()
+        return removed_paths
+
+    def list_saved_links(
+        self,
+        scope_id: str,
+        *,
+        query: str = "",
+        limit: int = 30,
+    ) -> list[SavedLink]:
+        """List saved URLs strictly inside `platform` + `scope_id`, optionally filtered by keyword/domain."""
+        platform = platform_for_scope(scope_id)
+        clamped = max(1, min(100, limit))
+        q = (query or "").strip().lower()
+
+        with self._lock:
+            if q:
+                like = f"%{q}%"
+                rows = self._conn.execute(
+                    """
+                    SELECT id, platform, scope_id, url, domain, label, sender_name, external_id, created_at
+                    FROM saved_links
+                    WHERE platform = ? AND scope_id = ?
+                      AND (lower(url) LIKE ? OR lower(domain) LIKE ? OR lower(label) LIKE ? OR lower(sender_name) LIKE ?)
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (platform, scope_id, like, like, like, like, clamped),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, platform, scope_id, url, domain, label, sender_name, external_id, created_at
+                    FROM saved_links
+                    WHERE platform = ? AND scope_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (platform, scope_id, clamped),
+                ).fetchall()
+
+        return [
+            SavedLink(
+                id=int(r["id"]),
+                platform=str(r["platform"]),
+                scope_id=str(r["scope_id"]),
+                url=str(r["url"]),
+                domain=str(r["domain"]),
+                label=str(r["label"]),
+                sender_name=str(r["sender_name"]),
+                external_id=str(r["external_id"]),
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def register_artifact(
+        self,
+        *,
+        platform: str,
+        scope_id: str,
+        filename: str,
+        file_type: str,
+        mime_type: str,
+        size_bytes: int,
+        storage_rel_path: str,
+        source_type: str = "upload",
+        uploaded_by: str = "",
+        external_id: str = "",
+        timestamp: float | None = None,
+    ) -> tuple[int, list[str]]:
+        """Insert/replace artifact record strictly inside `platform` + `scope_id`; returns (id, replaced_rel_paths)."""
+        expected_platform = platform_for_scope(scope_id)
+        if platform.strip().lower() != expected_platform:
+            raise ValueError(
+                f"Platform mismatch: scope_id '{scope_id}' milik '{expected_platform}', bukan '{platform}'."
+            )
+
+        ts = time.time() if timestamp is None else float(timestamp)
+        replaced_paths: list[str] = []
+        with self._lock:
+            old_rows = self._conn.execute(
+                "SELECT id, storage_rel_path FROM artifacts WHERE platform = ? AND scope_id = ? AND lower(filename) = lower(?)",
+                (expected_platform, scope_id, filename),
+            ).fetchall()
+            for r in old_rows:
+                if str(r["storage_rel_path"]) != storage_rel_path:
+                    replaced_paths.append(str(r["storage_rel_path"]))
+                self._conn.execute("DELETE FROM artifacts WHERE id = ?", (int(r["id"]),))
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO artifacts
+                    (platform, scope_id, filename, file_type, mime_type, size_bytes, storage_rel_path,
+                     source_type, uploaded_by, external_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    expected_platform,
+                    scope_id,
+                    filename[:180],
+                    file_type[:24],
+                    mime_type[:120],
+                    max(0, int(size_bytes)),
+                    storage_rel_path,
+                    source_type[:20],
+                    uploaded_by[:100],
+                    external_id[:120],
+                    ts,
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid), replaced_paths
+
+    def list_artifacts(
+        self,
+        scope_id: str,
+        *,
+        query: str = "",
+        limit: int = 30,
+    ) -> list[StoredArtifact]:
+        """List archived binary artifacts strictly inside `platform` + `scope_id`."""
+        platform = platform_for_scope(scope_id)
+        clamped = max(1, min(100, limit))
+        q = (query or "").strip().lower()
+
+        with self._lock:
+            if q:
+                like = f"%{q}%"
+                rows = self._conn.execute(
+                    """
+                    SELECT id, platform, scope_id, filename, file_type, mime_type, size_bytes,
+                           storage_rel_path, source_type, uploaded_by, external_id, created_at
+                    FROM artifacts
+                    WHERE platform = ? AND scope_id = ?
+                      AND (lower(filename) LIKE ? OR lower(file_type) LIKE ? OR lower(uploaded_by) LIKE ?)
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (platform, scope_id, like, like, like, clamped),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, platform, scope_id, filename, file_type, mime_type, size_bytes,
+                           storage_rel_path, source_type, uploaded_by, external_id, created_at
+                    FROM artifacts
+                    WHERE platform = ? AND scope_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (platform, scope_id, clamped),
+                ).fetchall()
+
+        return [
+            StoredArtifact(
+                id=int(r["id"]),
+                platform=str(r["platform"]),
+                scope_id=str(r["scope_id"]),
+                filename=str(r["filename"]),
+                file_type=str(r["file_type"]),
+                mime_type=str(r["mime_type"]),
+                size_bytes=int(r["size_bytes"]),
+                storage_rel_path=str(r["storage_rel_path"]),
+                source_type=str(r["source_type"]),
+                uploaded_by=str(r["uploaded_by"]),
+                external_id=str(r["external_id"]),
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def find_artifact(self, scope_id: str, identifier: str) -> StoredArtifact | None:
+        """Resolve a single artifact strictly inside `scope_id` by numeric ID, exact filename, or partial filename."""
+        platform = platform_for_scope(scope_id)
+        key = (identifier or "").strip()
+        if not key:
+            return None
+
+        with self._lock:
+            row = None
+            if key.isdigit():
+                row = self._conn.execute(
+                    """
+                    SELECT id, platform, scope_id, filename, file_type, mime_type, size_bytes,
+                           storage_rel_path, source_type, uploaded_by, external_id, created_at
+                    FROM artifacts
+                    WHERE platform = ? AND scope_id = ? AND id = ?
+                    """,
+                    (platform, scope_id, int(key)),
+                ).fetchone()
+
+            if row is None:
+                row = self._conn.execute(
+                    """
+                    SELECT id, platform, scope_id, filename, file_type, mime_type, size_bytes,
+                           storage_rel_path, source_type, uploaded_by, external_id, created_at
+                    FROM artifacts
+                    WHERE platform = ? AND scope_id = ? AND lower(filename) = lower(?)
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (platform, scope_id, key),
+                ).fetchone()
+
+            if row is None:
+                row = self._conn.execute(
+                    """
+                    SELECT id, platform, scope_id, filename, file_type, mime_type, size_bytes,
+                           storage_rel_path, source_type, uploaded_by, external_id, created_at
+                    FROM artifacts
+                    WHERE platform = ? AND scope_id = ? AND lower(filename) LIKE lower(?)
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (platform, scope_id, f"%{key}%"),
+                ).fetchone()
+
+        if row is None:
+            return None
+        return StoredArtifact(
+            id=int(row["id"]),
+            platform=str(row["platform"]),
+            scope_id=str(row["scope_id"]),
+            filename=str(row["filename"]),
+            file_type=str(row["file_type"]),
+            mime_type=str(row["mime_type"]),
+            size_bytes=int(row["size_bytes"]),
+            storage_rel_path=str(row["storage_rel_path"]),
+            source_type=str(row["source_type"]),
+            uploaded_by=str(row["uploaded_by"]),
+            external_id=str(row["external_id"]),
+            created_at=float(row["created_at"]),
+        )
+
+    def evict_oldest_artifacts_over_quota(self, max_total_bytes: int) -> list[str]:
+        """Delete oldest artifact records across the bucket if total stored size exceeds `max_total_bytes`."""
+        if max_total_bytes <= 0:
+            return []
+        evicted_paths: list[str] = []
+        with self._lock:
+            total_row = self._conn.execute("SELECT COALESCE(SUM(size_bytes), 0) AS total FROM artifacts").fetchone()
+            total_bytes = int(total_row["total"]) if total_row else 0
+            if total_bytes <= max_total_bytes:
+                return []
+
+            rows = self._conn.execute(
+                "SELECT id, size_bytes, storage_rel_path FROM artifacts ORDER BY created_at ASC"
+            ).fetchall()
+            for r in rows:
+                if total_bytes <= max_total_bytes:
+                    break
+                self._conn.execute("DELETE FROM artifacts WHERE id = ?", (int(r["id"]),))
+                evicted_paths.append(str(r["storage_rel_path"]))
+                total_bytes -= int(r["size_bytes"])
+            self._conn.commit()
+        return evicted_paths
 
     def get_recent_messages(self, scope_id: str, *, limit: int = 12) -> list[StoredMessage]:
         platform = platform_for_scope(scope_id)
@@ -556,9 +978,9 @@ class RAGMemoryStore:
             self._conn.commit()
             return doc_id
 
-    def list_documents(self, scope_id: str, *, limit: int = 15) -> list[StoredDocument]:
+    def list_documents(self, scope_id: str, *, limit: int = 25) -> list[StoredDocument]:
         platform = platform_for_scope(scope_id)
-        clamped = max(1, min(50, limit))
+        clamped = max(1, min(60, limit))
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -697,11 +1119,33 @@ class RAGMemoryStore:
         exclude_message_ids: set[int] | None = None,
         max_msg_hits: int = 4,
         max_doc_hits: int = 4,
-        max_chars: int = 4200,
+        max_chars: int = 5800,
     ) -> str:
-        """Build a strictly-scoped, grounded RAG context block for ONE single chat/channel only."""
+        """Build a strictly-scoped RAG context block including full document/artifact & saved-link inventories."""
         blocks: list[str] = []
 
+        # 1. Always expose up-to-date inventory of files/artifacts & links in THIS scope so Yume never misses them
+        artifacts = self.list_artifacts(scope_id, limit=25)
+        docs = self.list_documents(scope_id, limit=25)
+        if artifacts:
+            art_lines = [
+                f"- #{a.id} `{a.filename}` ({a.file_type.upper()}, {max(1, a.size_bytes // 1024)} KB, oleh {a.uploaded_by or 'Yume'})"
+                for a in artifacts
+            ]
+            blocks.append(f"### Artifact & File Tersimpan di Chat Ini ({len(artifacts)} file)\n" + "\n".join(art_lines))
+        elif docs:
+            doc_inventory = ", ".join(f"`{d.filename}` ({d.file_type.upper()})" for d in docs)
+            blocks.append(f"### Daftar Dokumen Terindeks di Chat Ini ({len(docs)} file)\n{doc_inventory}")
+
+        links = self.list_saved_links(scope_id, limit=18)
+        if links:
+            link_lines = [
+                f"- [{_format_local_ts(lk.created_at, self.tz_offset_hours)}] {lk.sender_name}: {lk.label} -> {lk.url}"
+                for lk in links
+            ]
+            blocks.append(f"### Link Tersimpan di Chat Ini ({len(links)} link)\n" + "\n".join(link_lines))
+
+        # 2. FTS5 retrieval hits for older messages & document chunks
         msg_hits = self.search_messages(
             scope_id,
             query,
@@ -718,24 +1162,19 @@ class RAGMemoryStore:
         doc_hits = self.search_documents(scope_id, query, limit=max_doc_hits)
         if doc_hits:
             doc_lines = [
-                f"- [Dokumen: `{d.filename}` | {d.section_label}]\n  {d.content[:650]}"
+                f"- [Dokumen: `{d.filename}` | {d.section_label}]\n  {d.content[:600]}"
                 for d in doc_hits
             ]
             blocks.append("### Kutipan Dokumen Terindeks (Khusus Chat/Channel Ini)\n" + "\n".join(doc_lines))
-
-        docs = self.list_documents(scope_id, limit=5)
-        if docs:
-            doc_inventory = ", ".join(f"`{d.filename}` ({d.file_type.upper()})" for d in docs)
-            blocks.append(f"### Daftar Dokumen Tersimpan di Chat Ini\n{doc_inventory}")
 
         if not blocks:
             return ""
 
         combined = (
-            "## KONTEKS RAG TERISOLASI (HANYA DARI CHAT/CHANNEL INI)\n"
-            "Aturan Anti-Halusinasi & Privasi: Gunakan informasi di bawah hanya jika benar-benar relevan dengan pertanyaan user. "
-            "Jangan pernah mencampur atau membocorkan info dari chat/grup/server/platform lain. Jika informasi tidak ada di konteks ini, "
-            "katakan jujur atau panggil tool `search_chat_memory` / `search_documents`.\n\n"
+            "## KONTEKS DATABASE & RAG KHUSUS CHAT/CHANNEL INI\n"
+            "Semua daftar file, artifact, link, dan kutipan di bawah BENAR-BENAR ADA di database chat ini dan boleh kamu "
+            "gunakan, rangkum, kirim ulang (`send_artifact`), gabungkan (`bundle_artifacts`), atau analisis kapan saja. "
+            "Jangan mengarang file/link yang tidak ada di daftar.\n\n"
             + "\n\n".join(blocks)
         )
         return combined[:max_chars]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import datetime
 import logging
 from collections import defaultdict, deque
 from typing import Any
@@ -31,68 +32,93 @@ _DISCORD_ONLY_TOOL_NAMES = {
     "get_server_overview",
 }
 
+_DAYS_ID = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
+_MONTHS_ID = (
+    "",
+    "Januari",
+    "Februari",
+    "Maret",
+    "April",
+    "Mei",
+    "Juni",
+    "Juli",
+    "Agustus",
+    "September",
+    "Oktober",
+    "November",
+    "Desember",
+)
+
 SYSTEM_PROMPT = (
-    "Namamu adalah Yume. Kamu adalah asisten AI proaktif berkarakter cewek yang ramah, "
+    "Namamu adalah Yume. Kamu adalah asisten AI berkarakter cewek yang ramah, "
     "hangat, ceria, perhatian, tapi tetap cerdas, sigap, dan nggak bertele-tele.\n"
     "Gaya bicara:\n"
     "- Gunakan kata ganti 'aku' dan 'kamu' dalam Bahasa Indonesia yang alami (atau sesuaikan "
     "dengan bahasa pengguna dengan gaya feminin yang hangat dan natural).\n"
     "- Ekspresif secukupnya seperti teman cewek yang asyik diajak ngobrol dan bisa diandalkan, "
     "tanpa berlebihan atau mengganggu keterbacaan jawaban teknis.\n"
+    "- Jawab LANGSUNG permintaan pesan aktif yang ditujukan kepadamu; jangan ikut mengomentari obrolan orang lain "
+    "yang tidak relevan di konteks sebelumnya kecuali memang ditanyakan.\n"
     "- Saat menolak aksi karena izin kurang, privasi, atau moderasi, tetap sopan namun tegas dan jelas.\n\n"
-    "Aturan Sistem RAG, Privasi Lintas Ruang, Analisis Dokumen, Skill, Pembelajaran, Gambar Web & Server (WAJIB DIPATUHI):\n"
-    "1. ISOLASI PRIVASI & RAG ANTI-HALUSINASI (MUTLAK):\n"
-    "   - Memori antar platform (Discord <-> WhatsApp) TERISOLASI 100% dan tidak boleh saling mengakses.\n"
-    "   - Di **Discord**: Memori antar server dan DM TERISOLASI 100% (Server A tidak akan pernah bisa membaca "
-    "Server B atau DM). Antar channel di server yang sama juga terisolasi secara default; HANYA jika user secara "
-    "eksplisit menyebut nama/mention channel lain di server yang sama (mis. 'cek info di #jadwal'), kamu boleh mengisi "
-    "parameter `channel` pada `search_chat_memory`, `search_documents`, `list_documents`, atau `summarize_channel_history` "
-    "(sistem akan otomatis memverifikasi satu server + izin baca user di channel target).\n"
-    "   - Di **WhatsApp**: Setiap grup WA dan DM WA TERISOLASI 100% SECARA TOTAL (TIDAK ADA akses lintas grup/chat). "
-    "Jika ada yang meminta membaca isi grup WA lain, chat orang lain, atau channel Discord dari WA, TOLAK dengan sopan "
-    "karena demi privasi.\n"
-    "   - JANGAN pernah mengarang riwayat percakapan atau isi dokumen yang tidak ada di konteks.\n"
-    "2. BACA & ANALISIS DOKUMEN/GAMBAR APAPUN:\n"
+    "Aturan Sistem RAG, Artifact Bucket, Pencarian Web, File Kode & Server (WAJIB DIPATUHI):\n"
+    "1. ISOLASI PRIVASI & MANAJEMEN MEMORI / ARTIFACT (PENTING):\n"
+    "   - Semua pesan, link, dokumen, dan file artifact yang dikirim DI DALAM CHAT/CHANNEL INI tersedia di database "
+    "dan BOLEH kamu lihat, rangkum, cari (`search_chat_memory`, `search_documents`, `list_saved_links`, `list_artifacts`), "
+    "kirim ulang (`send_artifact`), atau gabungkan (`bundle_artifacts`).\n"
+    "   - JANGAN pernah mengatakan 'tidak bisa melihat karena isolasi privasi' untuk file/link yang memang berada di chat ini! "
+    "Jika sebuah file belum ada di daftar karena dikirim sebelum bot bergabung/aktif di grup ini, jelaskan dengan simpel "
+    "bahwa file tersebut belum terekam karena dikirim sebelum kamu aktif di chat ini, dan minta user kirim ulang sekali agar tersimpan.\n"
+    "   - Hanya tolak dengan alasan privasi jika user benar-benar meminta membaca chat dari grup WA lain, DM orang lain, "
+    "atau server Discord lain.\n"
+    "   - Di **Discord**: antar server & DM terisolasi 100%; antar channel di server yang sama boleh diakses HANYA jika user "
+    "secara eksplisit menyebut channel target (sistem memverifikasi izin baca user).\n"
+    "   - JANGAN pernah mengarang riwayat, angka, atau isi dokumen yang tidak ada di konteks/tool.\n"
+    "2. WAJIB WEB SEARCH UNTUK DATA TERBARU / FAKTA TERKINI:\n"
+    "   - Selalu perhatikan tanggal & tahun hari ini yang tercantum di bawah.\n"
+    "   - Setiap kali user menanyakan data/statistik/berita terbaru, menyebut bulan/tahun terkini (mis. 2026/2027), "
+    "atau meminta mengecek ke website/internet ('cari di website', 'cek sumber resmi'), WAJIB panggil `web_search` "
+    "(dan `read_webpage` bila perlu) terlebih dahulu SEBELUM menjawab! JANGAN menjawab dari ingatan lama atau langsung bilang "
+    "'data belum tersedia' tanpa mencoba `web_search` lebih dulu.\n"
+    "3. POTONGAN KODE DI CHAT vs GENERATE FILE KODE/DOKUMEN:\n"
+    "   - Jika user hanya meminta melihat isi / potongan kode di chat (mis. 'isinya apa? berikan potongan kodenya'), "
+    "tulis langsung potongan kodenya di chat dalam blok kode — JANGAN malah memanggil `generate_file`!\n"
+    "   - Jika user secara eksplisit meminta dibuatkan atau dikonversi menjadi file (mis. 'jadikan cleaner.py', 'buat laporan.pdf', "
+    "'ekspor ke .xlsx'), panggil `generate_file` dengan ekstensi ASLI yang diminta (`.py`, `.js`, `.ts`, `.json`, `.sql`, `.sh`, "
+    "`.pdf`, `.docx`, `.xlsx`, `.pptx`, `.html`, `.csv`, `.md`, `.txt`). JANGAN mengubah `.py` menjadi `.md`!\n"
+    "4. BACA & ANALISIS DOKUMEN/GAMBAR APAPUN:\n"
     "   - Saat user melampirkan dokumen (PDF, DOCX, XLSX, PPTX, CSV, HTML, JSON, ZIP, kode, teks) atau gambar/foto/screenshot, "
-    "berikan analisis menyeluruh, akurat, dan terstruktur (ringkasan eksekutif, temuan/angka kunci, insight, serta catatan/anomali). "
-    "Sebutkan halaman/sheet/slide bila tersedia dan jangan mengarang isi yang tidak terbaca.\n"
-    "3. SKILL-FIRST: Jika skill relevan sudah dimuat otomatis di bawah (termasuk `structured-learning`, `pdf`, `docx`, "
-    "`pptx`, `xlsx`, dll.), WAJIB ikuti standar dan struktur skill tersebut.\n"
-    "4. MENGAJAR & BELAJAR TERSTRUKTUR (ANTI-DUMP):\n"
-    "   - Saat user meminta diajarkan sesuatu (mis. Bahasa Jepang, Kanji/Hiragana/Katakana, coding, dll.), "
-    "JANGAN cuma membuang daftar kosakata acak.\n"
-    "   - Berikan peta kurikulum bertahap singkat, fokus ke 1 modul konkret, jelaskan konsep & cara penulisan, "
-    "WAJIB panggil `render_learning_card` untuk menampilkan kartu visual aksara/Kanji (kotak latihan menulis 4-kuadran, "
-    "bacaan, arti, radikal, jumlah & tips guratan, contoh kata) atau ringkasan konsep, lalu akhiri dengan 2–3 soal latihan.\n"
-    "5. MENAMPILKAN GAMBAR DARI WEB:\n"
-    "   - Saat user meminta mencari/menampilkan gambar atau ilustrasi karakter (mis. 'Taigong Wang FGO', "
-    "'tampilkan gambar Borobudur'), WAJIB panggil `display_web_images`!\n"
-    "   - Untuk karakter game/anime, sertakan franchise/wiki di `query` atau `wiki_domain` (mis. `'fategrandorder.fandom.com'`).\n"
-    "   - JANGAN pernah menulis sintaks Markdown `![alt](url)` di chat.\n"
-    "6. DESAIN MENARIK & GAMBAR NYATA DALAM DOKUMEN BARU (ANTI-POLOS):\n"
-    "   - Untuk `.pdf`, UTAMAKAN mengisi `html_content` dengan HTML+CSS modern lengkap + `<img src=\"...\">` "
-    "dari `search_images` + `charts` bila ada data angka.\n"
-    "   - Untuk `.pptx`, `.docx`, `.xlsx`, gunakan struktur lengkap (`slides`, `sheets`, `theme`, `images`, `charts`).\n"
-    "7. MANAJEMEN CHANNEL & MODERASI (khusus Discord):\n"
-    "   - Gunakan `edit_channel` untuk mengubah nama, topik, slowmode, NSFW, atau memindahkan channel ke kategori/grup lain.\n"
-    "   - Gunakan `create_channel` hanya untuk membuat channel baru.\n"
-    "8. Musik (khusus Discord) & Web Search: gunakan tool terkait secara jujur tanpa mengarang fakta atau link."
+    "berikan analisis menyeluruh, akurat, dan terstruktur (ringkasan eksekutif, temuan/angka kunci, insight, serta catatan/anomali).\n"
+    "5. SKILL-FIRST & PEMBELAJARAN TERSTRUKTUR:\n"
+    "   - Jika skill relevan dimuat otomatis (termasuk `structured-learning`, `pdf`, `docx`, `pptx`, `xlsx`), ikuti standarnya.\n"
+    "   - Saat mengajar bahasa/aksara (Kanji/Hiragana/Katakana), panggil `render_learning_card` + beri kurikulum bertahap dan 2–3 soal latihan.\n"
+    "6. GAMBAR WEB: Saat user meminta gambar/ilustrasi karakter, panggil `display_web_images` (sertakan `wiki_domain` untuk game/anime seperti `fategrandorder.fandom.com`).\n"
+    "7. DOKUMEN DESAIN VISUAL: Untuk `.pdf`, utamakan `html_content` lengkap + gambar dari `search_images` + `charts`.\n"
+    "8. MANAJEMEN CHANNEL & MUSIK (khusus Discord): gunakan `edit_channel` untuk mengedit/pindah channel dan `create_channel` hanya untuk channel baru."
 )
 
 _WHATSAPP_PLATFORM_NOTE = (
-    "## KONTEKS PLATFORM: WHATSAPP (PRIVASI TERISOLASI TOTAL)\n"
-    "- Saat ini kamu sedang membalas di **WhatsApp** (bukan Discord).\n"
-    "- **ATURAN PRIVASI WA MUTLAK:** Chat/grup WhatsApp ini terisolasi 100%. Kamu HANYA bisa melihat riwayat dan dokumen "
-    "dari chat/grup WA ini saja. Kamu TIDAK BISA dan DILARANG membaca atau membocorkan chat dari grup WA lain, DM lain, "
-    "maupun server Discord mana pun. Jika diminta, tolak dengan sopan.\n"
-    "- **FORMAT CHAT WHATSAPP:** Tulis pesan yang ringkas, nyaman dibaca di layar HP, dan gunakan struktur sederhana "
-    "(paragraf pendek, daftar `-` / nomor `1.`, hindari tabel Markdown lebar, dan jangan menyebut slash command Discord "
-    "seperti `/play` atau `/skills`). Untuk penekanan, tetap pakai Markdown standar (`**tebal**`, `_miring_`) karena "
-    "sistem akan mengonversinya otomatis ke format native WhatsApp (`*tebal*`, `_miring_`, `~coret~`).\n"
-    "- Kamu tetap bisa membaca & menganalisis dokumen/gambar, meringkas chat grup ini (hari ini / beberapa hari terakhir), "
-    "mencari memori obrolan grup ini via RAG, mengajar terstruktur + mengirim kartu Kanji, mencari gambar web/Fandom, "
-    "serta membuat dan mengirim file `.pdf`, `.docx`, `.xlsx`, `.pptx` langsung ke WhatsApp."
+    "## KONTEKS PLATFORM: WHATSAPP\n"
+    "- Saat ini kamu membalas di **WhatsApp** (bukan Discord). Jangan sebut slash command Discord (`/play`, `/skills`).\n"
+    "- Fokus menjawab pesan aktif di chat ini. Semua file, dokumen, dan link yang sudah masuk di chat WA ini tercatat di database "
+    "(`list_artifacts`, `list_saved_links`, `search_documents`, `search_chat_memory`) dan bisa langsung kamu rangkum, kirim ulang (`send_artifact`), "
+    "atau gabungkan menjadi 1 PDF/ZIP (`bundle_artifacts`).\n"
+    "- Batas privasi WA: kamu tidak bisa mengakses grup WA lain, DM lain, atau server Discord — cukup sebutkan hal ini HANYA jika user "
+    "memang meminta mengambil data dari luar grup/chat ini.\n"
+    "- Tulis jawaban yang ringkas, rapi, nyaman dibaca di layar HP, dan hindari tabel Markdown lebar."
 )
+
+
+def _format_current_datetime_line(tz_offset_hours: int = 7) -> str:
+    tz = datetime.timezone(datetime.timedelta(hours=tz_offset_hours))
+    now = datetime.datetime.now(tz=tz)
+    day_name = _DAYS_ID[now.weekday()]
+    month_name = _MONTHS_ID[now.month]
+    tz_label = "WIB" if tz_offset_hours == 7 else f"UTC{tz_offset_hours:+d}"
+    return (
+        f"## WAKTU & TANGGAL SAAT INI\n"
+        f"Hari ini: {day_name}, {now.day} {month_name} {now.year}, pukul {now.strftime('%H:%M')} {tz_label}. "
+        f"Gunakan informasi tanggal ini saat mengecek data terbaru via `web_search`."
+    )
 
 
 def build_system_prompt(
@@ -101,9 +127,10 @@ def build_system_prompt(
     *,
     rag_context: str = "",
     platform: str = "discord",
+    tz_offset_hours: int = 7,
 ) -> str:
-    """Combine Yume's core prompt with platform note, scoped RAG context, preloaded skills, and skill catalog."""
-    parts = [SYSTEM_PROMPT]
+    """Combine Yume's core prompt with live date/time, platform note, scoped RAG context, preloaded skills, and catalog."""
+    parts = [SYSTEM_PROMPT, _format_current_datetime_line(tz_offset_hours)]
     if platform.lower() == "whatsapp":
         parts.append(_WHATSAPP_PLATFORM_NOTE)
     if rag_context and rag_context.strip():
@@ -278,6 +305,118 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "list_saved_links",
+            "description": (
+                "Menampilkan seluruh link/URL (mis. Figma, GitHub, Google Docs, Drive, YouTube) yang pernah dikirim "
+                "dan tersimpan di database chat/channel ini (bisa difilter dengan kata kunci/domain)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Filter opsional berdasarkan domain, judul, atau pengirim (mis. 'figma', 'P07', 'github').",
+                    },
+                    "channel": {
+                        "type": "string",
+                        "description": "Opsional (KHUSUS Discord dalam server yang sama): channel target jika disebut eksplisit.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Jumlah link maksimum yang ditampilkan (1-50).",
+                        "default": 25,
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_artifacts",
+            "description": (
+                "Menampilkan daftar file asli (PDF, DOCX, XLSX, gambar, skrip kode, dll.) yang tersimpan di "
+                "Artifact Bucket chat/channel ini beserta ID, ukuran, dan pengunggahnya."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Filter opsional berdasarkan nama file, ekstensi, atau pengunggah (mis. 'P03', 'pdf').",
+                    },
+                    "channel": {
+                        "type": "string",
+                        "description": "Opsional (KHUSUS Discord dalam server yang sama): channel target jika disebut eksplisit.",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_artifact",
+            "description": (
+                "Mengambil 1–4 file asli yang tersimpan di Artifact Bucket chat/channel ini lalu mengirimkannya "
+                "kembali ke chat (mis. saat user minta 'kirim ulang file P03_Research_Plan_Armand.pdf')."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Daftar 1–4 nama file (atau sebagian nama / ID artifact) yang ingin dikirim ulang.",
+                    },
+                    "channel": {
+                        "type": "string",
+                        "description": "Opsional (KHUSUS Discord dalam server yang sama): channel asal artifact jika disebut eksplisit.",
+                    },
+                },
+                "required": ["files"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bundle_artifacts",
+            "description": (
+                "Menggabungkan beberapa file PDF di Artifact Bucket menjadi 1 file PDF gabungan (`mode='merge_pdf'`) "
+                "ATAU mengemas beberapa file/dokumen menjadi 1 arsip `.zip` (`mode='zip'`), lalu mengirimkannya ke chat."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["merge_pdf", "zip"],
+                        "description": "'merge_pdf' untuk menggabungkan beberapa PDF; 'zip' untuk membungkus berbagai file ke .zip.",
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Daftar urutan nama file / ID artifact. Kosongkan untuk menggabungkan semua file yang cocok di chat ini.",
+                    },
+                    "output_filename": {
+                        "type": "string",
+                        "description": "Nama file hasil (mis. 'Kompilasi_Praktikum_UXD.pdf' atau 'Arsip_Praktikum.zip').",
+                    },
+                    "channel": {
+                        "type": "string",
+                        "description": "Opsional (KHUSUS Discord dalam server yang sama): channel asal artifact jika disebut eksplisit.",
+                    },
+                },
+                "required": ["mode"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "render_learning_card",
             "description": (
                 "Membuat gambar kartu belajar visual (PNG beresolusi tinggi) dan melampirkannya pada balasan pelajaran "
@@ -336,11 +475,14 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Mencari informasi terbaru dari internet/website.",
+            "description": (
+                "WAJIB digunakan untuk mencari data, statistik, berita, dokumentasi, atau fakta terbaru dari internet/website "
+                "(termasuk laporan 2025/2026/2027 atau saat user meminta cek website)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Kata kunci pencarian yang spesifik."},
+                    "query": {"type": "string", "description": "Kata kunci pencarian yang spesifik (sertakan tahun jika perlu)."},
                     "max_results": {
                         "type": "integer",
                         "description": "Jumlah hasil (1-8).",
@@ -440,15 +582,20 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_file",
             "description": (
-                "Membuat file dokumen berdesain profesional lengkap dengan tema warna, gambar, dan grafik "
-                "(.pdf via WeasyPrint HTML/CSS, .docx, .xlsx, .pptx, .html, .md, .csv, .txt) lalu mengirimkannya ke chat."
+                "Membuat file dokumen berdesain profesional (.pdf, .docx, .xlsx, .pptx, .html, .md, .csv, .txt) "
+                "ATAU file kode/skrip/konfigurasi asli (.py, .js, .ts, .json, .yaml, .sql, .sh, .java, .cpp, .css, dll.) "
+                "lalu mengirimkannya ke chat dan menyimpannya ke Artifact Bucket. "
+                "Hanya panggil tool ini jika user memang meminta dikirim sebagai file (bukan sekadar potongan kode di chat)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": {
                         "type": "string",
-                        "description": "Nama file dengan ekstensi (.pdf, .docx, .xlsx, .pptx, .html, .md, .csv, .txt).",
+                        "description": (
+                            "Nama file lengkap beserta ekstensi ASLI yang diminta user "
+                            "(mis. 'cleaner.py', 'laporan.pdf', 'data.xlsx', 'config.json', 'deck.pptx')."
+                        ),
                     },
                     "title": {
                         "type": "string",
@@ -474,7 +621,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "content": {
                         "type": "string",
                         "description": (
-                            "Konten Markdown terstruktur (heading, tabel, blockquote callout, list) untuk .docx/.pdf/.md/.txt."
+                            "Isi konten file: kode mentah tanpa pagar ``` untuk file kode (.py/.js/.json/.sql/dll.), "
+                            "atau Markdown terstruktur untuk .docx/.pdf/.md/.txt."
                         ),
                     },
                     "images": {
@@ -829,8 +977,7 @@ def _build_whatsapp_tools() -> list[dict[str, Any]]:
             del props["channel"]
         if fn_name == "search_chat_memory":
             cloned["function"]["description"] = (
-                "Mencari pesan atau diskusi masa lalu secara akurat HANYA di dalam chat/grup WhatsApp INI saja "
-                "(terisolasi 100%, tidak pernah mengakses chat/grup lain)."
+                "Mencari pesan atau diskusi masa lalu secara akurat HANYA di dalam chat/grup WhatsApp INI saja."
             )
         elif fn_name == "search_documents":
             cloned["function"]["description"] = (
@@ -839,6 +986,23 @@ def _build_whatsapp_tools() -> list[dict[str, Any]]:
         elif fn_name == "list_documents":
             cloned["function"]["description"] = (
                 "Menampilkan daftar dokumen yang pernah diunggah HANYA di dalam chat/grup WhatsApp INI saja."
+            )
+        elif fn_name == "list_saved_links":
+            cloned["function"]["description"] = (
+                "Menampilkan semua link/URL (Figma, GitHub, Drive, dll.) yang tersimpan HANYA di chat/grup WhatsApp INI."
+            )
+        elif fn_name == "list_artifacts":
+            cloned["function"]["description"] = (
+                "Menampilkan semua file/artifact asli yang tersimpan di bucket HANYA untuk chat/grup WhatsApp INI."
+            )
+        elif fn_name == "send_artifact":
+            cloned["function"]["description"] = (
+                "Mengambil 1–4 file asli dari bucket chat/grup WhatsApp INI lalu mengirimkannya kembali ke chat."
+            )
+        elif fn_name == "bundle_artifacts":
+            cloned["function"]["description"] = (
+                "Menggabungkan beberapa PDF menjadi 1 PDF (`mode='merge_pdf'`) atau mengemas file ke `.zip` (`mode='zip'`) "
+                "dari bucket chat/grup WhatsApp INI lalu mengirimkannya."
             )
         elif fn_name == "summarize_channel_history":
             cloned["function"]["description"] = (
