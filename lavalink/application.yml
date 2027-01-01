@@ -1,8 +1,6 @@
 server:
-  port: ${SERVER_PORT:2333}
+  port: 2333
   address: 0.0.0.0
-  http2:
-    enabled: false
 
 plugins:
   youtube:
@@ -12,9 +10,9 @@ plugins:
     allowDirectPlaylistIds: true
     clients:
       - ANDROID_VR
+      - MUSIC
       - IOS
       - ANDROID
-      - MUSIC
       - TVHTML5_SIMPLY
       - WEBEMBEDDED
       - WEB
@@ -93,21 +91,15 @@ lavalink:
     playerUpdateInterval: 5
     youtubeSearchEnabled: true
     soundcloudSearchEnabled: true
-    gc-warnings: true
-    # Penting untuk Lavalink 4.3+ di GCP e2-micro (US -> seas.discord.media + DAVE handshake):
-    # Default 3000ms terlalu singkat sehingga sering memicu HTTP 500 "Failed to connect to voice server".
+    # Lavalink 4.3+ defaults voice connect timeout to 3000ms (too tight for GCP e2-micro + DAVE handshake)
     timeouts:
       connectTimeoutMs: 15000
-      connectionRequestTimeoutMs: 10000
+      connectionRequestTimeoutMs: 15000
       socketTimeoutMs: 15000
     koe:
       cipherPreferencePolicy: "heuristic"
       daveLogging: true
       gatewayConnectTimeoutMs: 15000
-
-metrics:
-  prometheus:
-    enabled: false
 
 logging:
   level:
