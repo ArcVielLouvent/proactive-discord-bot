@@ -18,20 +18,21 @@ from bot.services.llm import (
 )
 
 
-def test_yume_persona_in_system_prompt() -> None:
+def test_yume_persona_and_live_date_in_system_prompt() -> None:
     assert "Yume" in SYSTEM_PROMPT
     assert "cewek" in SYSTEM_PROMPT.lower()
     assert "'aku'" in SYSTEM_PROMPT
     combined = build_system_prompt(
         "- `docx`: Word docs",
         "## PRELOADED\nUse clean layout.",
-        rag_context="## KONTEKS RAG TERISOLASI\n- Info tes",
+        rag_context="## KONTEKS DATABASE & RAG\n- Info tes",
         platform="whatsapp",
     )
     assert "docx" in combined
     assert "PRELOADED" in combined
-    assert "KONTEKS RAG TERISOLASI" in combined
+    assert "KONTEKS DATABASE & RAG" in combined
     assert "WHATSAPP" in combined
+    assert "WAKTU & TANGGAL SAAT INI" in combined
 
 
 def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
@@ -47,7 +48,7 @@ def test_serialize_assistant_tool_message_preserves_thought_signature() -> None:
 
 
 def test_agent_and_whatsapp_tools_schema_integrity() -> None:
-    assert len(AGENT_TOOLS) == 23
+    assert len(AGENT_TOOLS) == 27
     names = set()
     for tool in AGENT_TOOLS:
         assert tool["type"] == "function"
@@ -65,6 +66,10 @@ def test_agent_and_whatsapp_tools_schema_integrity() -> None:
         "search_chat_memory",
         "search_documents",
         "list_documents",
+        "list_saved_links",
+        "list_artifacts",
+        "send_artifact",
+        "bundle_artifacts",
         "search_images",
         "display_web_images",
         "edit_channel",
@@ -72,10 +77,16 @@ def test_agent_and_whatsapp_tools_schema_integrity() -> None:
     }.issubset(names)
 
     wa_names = {t["function"]["name"] for t in WHATSAPP_TOOLS}
-    assert "search_chat_memory" in wa_names
-    assert "search_documents" in wa_names
-    assert "generate_file" in wa_names
-    assert "render_learning_card" in wa_names
+    assert {
+        "search_chat_memory",
+        "search_documents",
+        "list_saved_links",
+        "list_artifacts",
+        "send_artifact",
+        "bundle_artifacts",
+        "generate_file",
+        "render_learning_card",
+    }.issubset(wa_names)
     assert "create_channel" not in wa_names
     assert "play_music" not in wa_names
 
@@ -115,6 +126,7 @@ def test_settings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.llm_model == "gemini-helium"
     assert settings.llm_fallback_models == ("gemini-3.5-flash-lite",)
     assert settings.llm_timeout_seconds == 25.0
+    assert settings.artifact_bucket_max_mb == 250
     assert settings.wa_enabled is True
     with pytest.raises(RuntimeError):
         settings.validate_runtime()

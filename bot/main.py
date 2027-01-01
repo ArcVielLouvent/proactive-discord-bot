@@ -5,6 +5,7 @@ import discord
 from discord.ext import commands
 
 from bot.config import Settings
+from bot.services.artifact_store import ScopedArtifactBucket
 from bot.services.llm import ChannelMemory, LLMAgentClient
 from bot.services.rag_memory import RAGMemoryStore
 from bot.services.skill_registry import SkillRegistry
@@ -65,6 +66,11 @@ class ProactiveBot(commands.Bot):
             retention_days=settings.rag_retention_days,
             tz_offset_hours=settings.tz_offset_hours,
         )
+        self.artifacts = ScopedArtifactBucket(
+            rag_store=self.rag_memory,
+            bucket_dir=settings.artifact_bucket_dir,
+            max_total_mb=settings.artifact_bucket_max_mb,
+        )
         self.memory = ChannelMemory(max_messages=settings.memory_window_size)
         self.wa_server: WhatsAppBridgeServer | None = (
             WhatsAppBridgeServer(self) if settings.wa_enabled else None
@@ -109,7 +115,6 @@ class ProactiveBot(commands.Bot):
             music_cog.start_lavalink_background()  # type: ignore[attr-defined]
 
     async def close(self) -> None:
-        # Flush exact music playback positions & queues BEFORE Discord disconnects voice clients
         music_cog = self.get_cog("MusicCog")
         if music_cog is not None:
             try:
@@ -130,7 +135,7 @@ class ProactiveBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
         if self.user:
             logger.info(
-                "%s aktif sebagai %s (ID: %s) di %d server (LLM: %s, fallback: %s, timeout: %.0fs, RAG: %s, WA Bridge: %s)",
+                "%s aktif sebagai %s (ID: %s) di %d server (LLM: %s, fallback: %s, timeout: %.0fs, RAG: %s, Bucket: %dMB, WA: %s)",
                 self.settings.bot_name,
                 self.user,
                 self.user.id,
@@ -139,6 +144,7 @@ class ProactiveBot(commands.Bot):
                 ", ".join(self.settings.llm_fallback_models) or "-",
                 self.settings.llm_timeout_seconds,
                 self.settings.rag_db_path,
+                self.settings.artifact_bucket_max_mb,
                 "ON" if self.wa_server else "OFF",
             )
         if not self._guild_cleanup_done:

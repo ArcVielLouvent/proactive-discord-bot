@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
+from bot.services.artifact_store import create_any_file_async
 from bot.services.doc_reader import ParsedDocument, parse_document_bytes
 from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file_async
 from bot.services.llm import (
@@ -47,7 +48,6 @@ def should_reply_whatsapp(
     """
     raw = (text or "").strip()
 
-    # Strip leading WhatsApp numeric @mention like "@6281234567890" when explicitly mentioned
     cleaned = re.sub(r"^\s*@\d{6,20}\b[,:\s]*", "", raw).strip() if is_mentioned else raw
 
     name_pattern = re.compile(rf"^\s*@?{re.escape(bot_name)}(?:[,:\s]+|$)", re.IGNORECASE)
@@ -60,7 +60,6 @@ def should_reply_whatsapp(
             return True, "Baca dan analisis file/gambar yang aku kirim ini secara menyeluruh dan terstruktur."
         return bool(cleaned), cleaned
 
-    # Group rules (strictly non-proactive, no manual @tag needed if user writes "yume ...")
     matched_name = bool(name_pattern.match(cleaned))
     matched_cmd = bool(cmd_pattern.match(cleaned))
     if not (matched_name or matched_cmd or is_mentioned or is_reply_to_bot):
@@ -74,7 +73,7 @@ def should_reply_whatsapp(
 
 
 class WhatsAppBridgeServer:
-    """Internal aiohttp server bridging the lightweight Baileys Node.js sidecar to Yume's shared RAG & Agent brain."""
+    """Internal aiohttp server bridging the lightweight Baileys Node.js sidecar to Yume's shared RAG, Artifact Bucket & Agent brain."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -90,9 +89,10 @@ class WhatsAppBridgeServer:
         return lock
 
     async def start(self) -> None:
-        app = web.Application(client_max_size=20 * 1024 * 1024)  # 20 MB for base64 documents/images
+        app = web.Application(client_max_size=24 * 1024 * 1024)
         app.router.add_get("/internal/health", self._handle_health)
         app.router.add_post("/internal/wa/history-sync", self._handle_history_sync)
+        app.router.add_post("/internal/wa/revoke", self._handle_revoke)
         app.router.add_post("/internal/wa/message", self._handle_message)
 
         self._runner = web.AppRunner(app)
@@ -114,6 +114,23 @@ class WhatsAppBridgeServer:
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "bot_name": self.bot.settings.bot_name})
+
+    async def _handle_revoke(self, request: web.Request) -> web.Response:
+        """Delete revoked WhatsApp messages, links, and artifacts from this chat's scoped store."""
+        if not self._verify_secret(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        chat_jid = str(payload.get("chat_jid") or "").strip()
+        target_id = str(payload.get("message_id") or "").strip()
+        if chat_jid and target_id:
+            scope_id = make_whatsapp_scope(chat_jid)
+            await asyncio.to_thread(self.bot.artifacts.delete_by_external_id, scope_id, target_id)
+            logger.info("Pesan/link/artifact WA yang dihapus dibersihkan dari DB (%s, id=%s)", chat_jid, target_id)
+        return web.json_response({"ok": True})
 
     async def _handle_history_sync(self, request: web.Request) -> web.Response:
         if not self._verify_secret(request):
@@ -179,7 +196,7 @@ class WhatsAppBridgeServer:
 
         scope_id = make_whatsapp_scope(chat_jid)
 
-        # 1. Always persist incoming message text to this WA chat's isolated RAG store
+        # 1. Always persist incoming message text + auto-extract any URLs into this WA chat's isolated store
         stored_text = raw_text
         if has_attachment:
             att_name = str(attachment.get("filename") or "lampiran")
@@ -198,7 +215,7 @@ class WhatsAppBridgeServer:
                 external_id=message_id,
             )
 
-        # 2. Parse & index uploaded document immediately into this WA scope (even if not directly tagged)
+        # 2. Save raw file to scoped Artifact Bucket AND parse/index text into RAG immediately
         parsed_doc: ParsedDocument | None = None
         doc_parse_error = ""
         if has_attachment:
@@ -206,6 +223,19 @@ class WhatsAppBridgeServer:
                 raw_bytes = base64.b64decode(str(attachment.get("data_b64") or ""))
                 att_filename = str(attachment.get("filename") or "dokumen.bin")
                 att_mime = str(attachment.get("mime_type") or "")
+
+                saved_art = await asyncio.to_thread(
+                    self.bot.artifacts.save_artifact,
+                    platform="whatsapp",
+                    scope_id=scope_id,
+                    filename=att_filename,
+                    raw_bytes=raw_bytes,
+                    mime_type=att_mime,
+                    source_type="upload",
+                    uploaded_by=sender_name,
+                    external_id=message_id,
+                )
+
                 parsed_doc = await asyncio.to_thread(
                     parse_document_bytes,
                     att_filename,
@@ -225,12 +255,14 @@ class WhatsAppBridgeServer:
                         page_count=parsed_doc.page_count,
                         char_count=parsed_doc.char_count,
                     )
-                    logger.info(
-                        "Dokumen WA terindeks di RAG (%s): %s (%d chunks)",
-                        chat_name,
-                        parsed_doc.filename,
-                        len(parsed_doc.chunks),
-                    )
+                logger.info(
+                    "File WA tersimpan di bucket & RAG (%s): %s (%d KB, art_id=%s, chunks=%d)",
+                    chat_name,
+                    att_filename,
+                    max(1, len(raw_bytes) // 1024),
+                    saved_art.id if saved_art else "-",
+                    len(parsed_doc.chunks) if parsed_doc else 0,
+                )
             except Exception as exc:
                 doc_parse_error = str(exc)
                 logger.warning("Gagal parsing lampiran WA di %s: %s", chat_name, exc)
@@ -250,9 +282,9 @@ class WhatsAppBridgeServer:
         if not user_text:
             greeting = (
                 f"Hai! Aku **{self.bot.settings.bot_name}** ✨ Ada yang bisa aku bantu? "
-                "Kamu bisa kirim dokumen apa pun (PDF/DOCX/XLSX/PPTX/CSV/gambar) untuk aku analisis, "
-                "minta ringkas chat grup hari ini / beberapa hari terakhir, belajar terstruktur (termasuk kartu Kanji), "
-                "atau bikinin file PDF/Word/PPT."
+                "Kamu bisa kirim dokumen apa pun (PDF/DOCX/XLSX/PPTX/CSV/kode/gambar) untuk aku simpan & analisis, "
+                "minta daftar link/file tersimpan, gabungkan PDF, ringkas chat grup, belajar terstruktur (termasuk kartu Kanji), "
+                "atau bikinin file PDF/Word/PPT/Python."
             )
             return web.json_response(
                 {"should_reply": True, "text": format_markdown_for_whatsapp(greeting), "attachments": []}
@@ -340,7 +372,7 @@ class WhatsAppBridgeServer:
         if not msgs:
             return (
                 f"Belum ada catatan pesan yang tersimpan untuk {period_label} di chat ini. "
-                "Catatan baru mulai terekam sejak aku aktif/bergabung di chat ini ya.",
+                "Catatan mulai terekam sejak aku aktif/bergabung di chat ini ya.",
                 [],
             )
 
@@ -379,6 +411,16 @@ class WhatsAppBridgeServer:
             title=f"Ringkasan Chat {chat_name}",
             subtitle=f"Periode: {period_label} ({len(msgs)} pesan)",
             theme="ocean",
+        )
+        await asyncio.to_thread(
+            self.bot.artifacts.save_artifact,
+            platform="whatsapp",
+            scope_id=scope_id,
+            filename=generated.filename,
+            raw_bytes=generated.content_bytes,
+            mime_type=generated.mime_type,
+            source_type="generated",
+            uploaded_by=self.bot.settings.bot_name,
         )
         att = {
             "filename": generated.filename,
@@ -426,17 +468,19 @@ class WhatsAppBridgeServer:
             preloaded_skills=preloaded_prompt,
             rag_context=rag_context,
             platform="whatsapp",
+            tz_offset_hours=self.bot.settings.tz_offset_hours,
         )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for row in history_rows[-10:]:
-            role = "assistant" if row.is_bot else "user"
-            content = row.content if row.is_bot else f"[{row.author_name}]: {row.content}"
-            messages.append({"role": role, "content": content})
+            if row.is_bot:
+                messages.append({"role": "assistant", "content": row.content})
+            else:
+                messages.append({"role": "user", "content": f"[Konteks sebelumnya — {row.author_name}]: {row.content}"})
 
-        turn_parts = [f"[{sender_name}]: {user_text}"]
+        turn_parts = [f"[PESAN AKTIF dari {sender_name} — jawab langsung pesan ini]: {user_text}"]
         if quoted_text:
-            turn_parts.append(f"[Membalas pesan sebelumnya]: {quoted_text[:600]}")
+            turn_parts.append(f"[Membalas pesan]: {quoted_text[:600]}")
         image_uris: list[str] = []
         if parsed_doc is not None:
             if parsed_doc.is_image and parsed_doc.image_data_uri:
@@ -445,7 +489,7 @@ class WhatsAppBridgeServer:
             else:
                 warn_txt = f"\nCatatan: {' '.join(parsed_doc.warnings)}" if parsed_doc.warnings else ""
                 turn_parts.append(
-                    f"[Lampiran Dokumen Baru Terindeks: {parsed_doc.summary}{warn_txt}]\n\n"
+                    f"[Lampiran Dokumen Baru Tersimpan di Bucket & RAG: {parsed_doc.summary}{warn_txt}]\n\n"
                     f"Isi dokumen:\n{parsed_doc.preview_text}"
                 )
         elif doc_parse_error:
@@ -499,7 +543,7 @@ class WhatsAppBridgeServer:
                         {
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": "Sync skill hanya bisa dilakukan oleh admin dari Discord (`/skills sync`).",
+                            "content": "Sync skill hanya bisa dilakukan oleh admin dari Discord.",
                         }
                     )
 
@@ -511,10 +555,11 @@ class WhatsAppBridgeServer:
                         days=int(args["days"]) if args.get("days") else None,
                         limit=int(args.get("limit", 8)),
                     )
-                    if not hits:
-                        tool_out = "Tidak ditemukan pesan yang cocok di riwayat chat ini."
-                    else:
-                        tool_out = self.bot.rag_memory.format_messages_transcript(hits, max_chars=6000)
+                    tool_out = (
+                        "Tidak ditemukan pesan yang cocok di riwayat chat ini."
+                        if not hits
+                        else self.bot.rag_memory.format_messages_transcript(hits, max_chars=6000)
+                    )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "search_documents":
@@ -525,24 +570,144 @@ class WhatsAppBridgeServer:
                         filename=str(args.get("filename", "")),
                         limit=int(args.get("limit", 6)),
                     )
-                    if not chunks:
-                        tool_out = "Tidak ditemukan potongan dokumen yang cocok di chat ini."
-                    else:
-                        tool_out = "\n\n".join(
-                            f"[{ch.filename} | {ch.section_label}]\n{ch.content}" for ch in chunks
-                        )
+                    tool_out = (
+                        "Tidak ditemukan potongan dokumen yang cocok di chat ini."
+                        if not chunks
+                        else "\n\n".join(f"[{ch.filename} | {ch.section_label}]\n{ch.content}" for ch in chunks)
+                    )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "list_documents":
                     docs = await asyncio.to_thread(self.bot.rag_memory.list_documents, scope_id)
-                    if not docs:
-                        tool_out = "Belum ada dokumen yang diunggah di chat ini."
-                    else:
-                        tool_out = "\n".join(
-                            f"- `{d.filename}` ({d.file_type.upper()}, {d.page_count} bagian, diunggah oleh {d.uploaded_by})"
+                    tool_out = (
+                        "Belum ada dokumen yang diunggah di chat ini sejak aku aktif."
+                        if not docs
+                        else "\n".join(
+                            f"- `{d.filename}` ({d.file_type.upper()}, {d.page_count} bagian, oleh {d.uploaded_by})"
                             for d in docs
                         )
+                    )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "list_saved_links":
+                    links = await asyncio.to_thread(
+                        self.bot.rag_memory.list_saved_links,
+                        scope_id,
+                        query=str(args.get("query", "")),
+                        limit=int(args.get("limit", 25)),
+                    )
+                    tool_out = (
+                        "Belum ada link yang tersimpan di chat ini."
+                        if not links
+                        else "\n".join(
+                            f"- {lk.label} (oleh {lk.sender_name}): {lk.url}"
+                            for lk in links
+                        )
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "list_artifacts":
+                    arts = await asyncio.to_thread(
+                        self.bot.rag_memory.list_artifacts,
+                        scope_id,
+                        query=str(args.get("query", "")),
+                        limit=30,
+                    )
+                    tool_out = (
+                        "Belum ada file tersimpan di Artifact Bucket chat ini."
+                        if not arts
+                        else "\n".join(
+                            f"- #{a.id} `{a.filename}` ({a.file_type.upper()}, {max(1, a.size_bytes // 1024)} KB, "
+                            f"{a.source_type}, oleh {a.uploaded_by or 'Yume'})"
+                            for a in arts
+                        )
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "send_artifact":
+                    requested = [str(x).strip() for x in (args.get("files") or []) if str(x).strip()][:4]
+                    sent_names: list[str] = []
+                    missing_names: list[str] = []
+                    for ident in requested:
+                        res = await asyncio.to_thread(self.bot.artifacts.read_artifact, scope_id, ident)
+                        if res is None:
+                            missing_names.append(ident)
+                            continue
+                        art, raw_bytes = res
+                        out_attachments.append(
+                            {
+                                "filename": art.filename,
+                                "mime_type": art.mime_type,
+                                "data_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                                "caption": f"Arsip: {art.filename}",
+                                "is_image": art.mime_type.startswith("image/"),
+                            }
+                        )
+                        sent_names.append(art.filename)
+                    if sent_names:
+                        note = f" (tidak ditemukan: {', '.join(missing_names)})" if missing_names else ""
+                        return f"Ini ya file dari arsip chat ini: {', '.join(f'`{n}`' for n in sent_names)}{note}", out_attachments
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": f"File tidak ditemukan di bucket chat ini: {', '.join(missing_names or ['(kosong)'])}. Cek daftar dengan `list_artifacts`.",
+                        }
+                    )
+
+                elif fn_name == "bundle_artifacts":
+                    mode = str(args.get("mode", "zip")).strip().lower()
+                    req_files = [str(x).strip() for x in (args.get("files") or []) if str(x).strip()] or None
+                    out_name = str(args.get("output_filename") or "").strip()
+                    try:
+                        if mode == "merge_pdf":
+                            merged_file, merged_names, skipped = await self.bot.artifacts.merge_pdfs_async(
+                                platform="whatsapp",
+                                scope_id=scope_id,
+                                identifiers=req_files,
+                                output_filename=out_name or "gabungan_dokumen.pdf",
+                            )
+                            out_attachments.append(
+                                {
+                                    "filename": merged_file.filename,
+                                    "mime_type": merged_file.mime_type,
+                                    "data_b64": base64.b64encode(merged_file.content_bytes).decode("ascii"),
+                                    "caption": f"PDF gabungan ({len(merged_names)} file)",
+                                    "is_image": False,
+                                }
+                            )
+                            skip_note = f"\nCatatan dilewati: {', '.join(skipped)}" if skipped else ""
+                            return (
+                                f"Sudah digabung ya! **{len(merged_names)} file PDF** digabung menjadi **`{merged_file.filename}`**:\n"
+                                + "\n".join(f"- {n}" for n in merged_names)
+                                + skip_note,
+                                out_attachments,
+                            )
+                        else:
+                            zip_file, included = await self.bot.artifacts.zip_artifacts_async(
+                                platform="whatsapp",
+                                scope_id=scope_id,
+                                identifiers=req_files,
+                                output_filename=out_name or "arsip_dokumen.zip",
+                            )
+                            out_attachments.append(
+                                {
+                                    "filename": zip_file.filename,
+                                    "mime_type": zip_file.mime_type,
+                                    "data_b64": base64.b64encode(zip_file.content_bytes).decode("ascii"),
+                                    "caption": f"Arsip ZIP ({len(included)} file)",
+                                    "is_image": False,
+                                }
+                            )
+                            return (
+                                f"Sudah dikemas ya! **{len(included)} file** dijadikan **`{zip_file.filename}`**:\n"
+                                + "\n".join(f"- {n}" for n in included),
+                                out_attachments,
+                            )
+                    except Exception as exc:
+                        messages.append(
+                            {"role": "tool", "tool_call_id": tc.id, "content": f"Gagal menggabungkan artifact: {exc}"}
+                        )
 
                 elif fn_name == "render_learning_card":
                     try:
@@ -634,7 +799,7 @@ class WhatsAppBridgeServer:
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": page_text})
 
                 elif fn_name == "generate_file":
-                    generated = await create_file_async(
+                    generated = await create_any_file_async(
                         filename=str(args.get("filename", "dokumen.pdf")),
                         content=str(args.get("content", "")),
                         title=args.get("title"),
@@ -648,12 +813,23 @@ class WhatsAppBridgeServer:
                         images=args.get("images"),
                         charts=args.get("charts"),
                     )
+                    # Archive generated artifact in this chat's bucket so it can be retrieved later too
+                    await asyncio.to_thread(
+                        self.bot.artifacts.save_artifact,
+                        platform="whatsapp",
+                        scope_id=scope_id,
+                        filename=generated.filename,
+                        raw_bytes=generated.content_bytes,
+                        mime_type=generated.mime_type,
+                        source_type="generated",
+                        uploaded_by=self.bot.settings.bot_name,
+                    )
                     out_attachments.append(
                         {
                             "filename": generated.filename,
                             "mime_type": generated.mime_type,
                             "data_b64": base64.b64encode(generated.content_bytes).decode("ascii"),
-                            "caption": f"File {generated.filename}",
+                            "caption": f"Sudah jadi ya! Ini file {generated.filename} untukmu.",
                             "is_image": False,
                         }
                     )

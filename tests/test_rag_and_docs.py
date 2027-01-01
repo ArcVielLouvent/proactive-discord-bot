@@ -5,14 +5,124 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from PIL import Image
+from pypdf import PdfReader
 
 from bot.cogs.agent import resolve_authorized_discord_scope
+from bot.services.artifact_store import ScopedArtifactBucket, create_any_file_async
 from bot.services.doc_reader import parse_document_bytes
 from bot.services.file_generator import create_file
 from bot.services.llm import WHATSAPP_TOOLS
 from bot.services.rag_memory import RAGMemoryStore, make_discord_scope, make_whatsapp_scope
 from bot.services.wa_formatter import format_markdown_for_whatsapp
 from bot.services.wa_server import should_reply_whatsapp
+
+
+@pytest.mark.asyncio
+async def test_native_code_file_generation_preserves_py_extension_and_unwraps_fences() -> None:
+    gen = await create_any_file_async(
+        "cleaner.py",
+        "```python\ndef clean(x):\n    return x.strip()\n```",
+    )
+    assert gen.filename == "cleaner.py"
+    assert "python" in gen.mime_type
+    text = gen.content_bytes.decode("utf-8")
+    assert "```" not in text
+    assert "def clean(x):" in text
+
+    gen_json = await create_any_file_async("config.json", '{"enabled": true}')
+    assert gen_json.filename == "config.json"
+    assert "json" in gen_json.mime_type
+
+
+def test_scoped_artifact_bucket_links_merge_pdf_zip_and_revoke(tmp_path: Path) -> None:
+    store = RAGMemoryStore(db_path=tmp_path / "rag.db", tz_offset_hours=7)
+    bucket = ScopedArtifactBucket(rag_store=store, bucket_dir=tmp_path / "artifacts", max_total_mb=50)
+    try:
+        wa_a = make_whatsapp_scope("1203630001@g.us")
+        wa_b = make_whatsapp_scope("1203630002@g.us")
+
+        # 1. Auto-extract Figma links and revoke deleted message
+        store.add_message(
+            platform="whatsapp",
+            scope_id=wa_a,
+            channel_name="Grup UXD",
+            author_name="Hasha",
+            author_id="62811",
+            content="https://www.figma.com/design/WBg9RV66/UXD-P09-Ideasi-Bounty-Issue-GitHub?node-id=0-1",
+            external_id="msg-figma-9",
+        )
+        store.add_message(
+            platform="whatsapp",
+            scope_id=wa_a,
+            channel_name="Grup UXD",
+            author_name="Armand",
+            author_id="62822",
+            content="https://www.figma.com/design/DELETED/Wrong-Link",
+            external_id="msg-deleted-1",
+        )
+        assert len(store.list_saved_links(wa_a, query="figma")) == 2
+        assert store.list_saved_links(wa_b, query="figma") == []  # strict isolation
+
+        bucket.delete_by_external_id(wa_a, "msg-deleted-1")
+        remaining_links = store.list_saved_links(wa_a, query="figma")
+        assert len(remaining_links) == 1
+        assert "UXD P09 Ideasi" in remaining_links[0].label
+
+        # 2. Save two PDFs into Group A bucket & verify Group B cannot read them
+        pdf1 = create_file("P02_Problem_Framing.pdf", "# P02\nProblem framing content.", title="P02")
+        pdf2 = create_file("P03_Research_Plan.pdf", "# P03\nResearch plan content.", title="P03")
+
+        art1 = bucket.save_artifact(
+            platform="whatsapp",
+            scope_id=wa_a,
+            filename=pdf1.filename,
+            raw_bytes=pdf1.content_bytes,
+            mime_type="application/pdf",
+            uploaded_by="Armand",
+        )
+        art2 = bucket.save_artifact(
+            platform="whatsapp",
+            scope_id=wa_a,
+            filename=pdf2.filename,
+            raw_bytes=pdf2.content_bytes,
+            mime_type="application/pdf",
+            uploaded_by="Hasha",
+        )
+        assert art1 is not None and art2 is not None
+        assert len(store.list_artifacts(wa_a)) == 2
+        assert store.list_artifacts(wa_b) == []
+        assert bucket.read_artifact(wa_b, "P02") is None
+
+        # 3. RAG context immediately includes BOTH artifacts and Figma links
+        ctx = store.build_rag_context(wa_a, "ingat semua file dan link di atas")
+        assert "P02_Problem_Framing.pdf" in ctx
+        assert "P03_Research_Plan.pdf" in ctx
+        assert "UXD-P09-Ideasi-Bounty-Issue-GitHub" in ctx
+
+        # 4. Merge PDFs strictly from Group A
+        merged, merged_names, skipped = bucket.merge_pdfs(
+            platform="whatsapp",
+            scope_id=wa_a,
+            identifiers=["P02", "P03"],
+            output_filename="UXD_Gabungan.pdf",
+        )
+        assert merged.filename == "UXD_Gabungan.pdf"
+        assert merged_names == ["P02_Problem_Framing.pdf", "P03_Research_Plan.pdf"]
+        assert skipped == []
+        assert len(PdfReader(io.BytesIO(merged.content_bytes)).pages) >= 2
+
+        # 5. Bundle ZIP strictly from Group A
+        zfile, included = bucket.zip_artifacts(
+            platform="whatsapp",
+            scope_id=wa_a,
+            identifiers=["P02", "P03"],
+            output_filename="UXD_Arsip.zip",
+        )
+        assert zfile.filename == "UXD_Arsip.zip"
+        with zipfile.ZipFile(io.BytesIO(zfile.content_bytes)) as zf:
+            assert set(zf.namelist()) == {"P02_Problem_Framing.pdf", "P03_Research_Plan.pdf"}
+    finally:
+        store.close()
 
 
 def test_format_markdown_for_whatsapp_converts_all_syntax_cleanly() -> None:

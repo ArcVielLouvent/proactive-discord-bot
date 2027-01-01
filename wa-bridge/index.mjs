@@ -14,7 +14,7 @@ const BOT_API_URL = (process.env.BOT_API_URL || "http://bot:8765").replace(/\/+$
 const BRIDGE_SECRET = process.env.WA_BRIDGE_SECRET || "yume-local-bridge";
 const WA_PHONE_NUMBER = (process.env.WA_PHONE_NUMBER || "").replace(/\D/g, "");
 const AUTH_DIR = process.env.WA_AUTH_DIR || "/app/auth";
-const MAX_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB cap for e2-micro RAM safety
+const MAX_MEDIA_BYTES = 12 * 1024 * 1024; // 12 MB cap aligned with Python doc_reader
 
 const logger = pino({ level: "warn" });
 const groupNameCache = new Map(); // jid -> { name, expiresAt }
@@ -27,8 +27,34 @@ function normalizeJidUser(jid) {
   return jid.split("@")[0].split(":")[0].toLowerCase();
 }
 
+/**
+ * Recursively unwrap WhatsApp message wrappers (ephemeral, viewOnce, documentWithCaption, edited)
+ * so forwarded documents, PDFs, DOCX, and captions are never missed.
+ */
+function unwrapMessage(rawMsg) {
+  let current = extractMessageContent(rawMsg) || rawMsg;
+  for (let depth = 0; depth < 6 && current && typeof current === "object"; depth += 1) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+    } else if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+    } else if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+    } else if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+    } else if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+    } else if (current.editedMessage?.message) {
+      current = current.editedMessage.message;
+    } else {
+      break;
+    }
+  }
+  return current || null;
+}
+
 function extractTextFromMessage(rawMsg) {
-  const msg = extractMessageContent(rawMsg);
+  const msg = unwrapMessage(rawMsg);
   if (!msg) return "";
   if (typeof msg.conversation === "string") return msg.conversation;
   if (msg.extendedTextMessage?.text) return msg.extendedTextMessage.text;
@@ -41,7 +67,7 @@ function extractTextFromMessage(rawMsg) {
 }
 
 function getContextInfo(rawMsg) {
-  const msg = extractMessageContent(rawMsg);
+  const msg = unwrapMessage(rawMsg);
   if (!msg) return null;
   const type = getContentType(msg);
   if (!type) return null;
@@ -100,7 +126,7 @@ async function waitForBotReady() {
 }
 
 async function extractAttachment(sock, waMsg) {
-  const content = extractMessageContent(waMsg.message);
+  const content = unwrapMessage(waMsg.message);
   if (!content) return null;
 
   const docMsg = content.documentMessage;
@@ -114,8 +140,10 @@ async function extractAttachment(sock, waMsg) {
   }
 
   try {
+    // Pass normalized unwrapped message copy so downloadMediaMessage handles documentWithCaptionMessage reliably
+    const normalizedMsg = { ...waMsg, message: content };
     const buffer = await downloadMediaMessage(
-      waMsg,
+      normalizedMsg,
       "buffer",
       {},
       { logger, reuploadRequest: sock.updateMediaMessage }
@@ -126,7 +154,7 @@ async function extractAttachment(sock, waMsg) {
 
     if (docMsg) {
       return {
-        filename: docMsg.fileName || "dokumen.bin",
+        filename: docMsg.fileName || docMsg.title || "dokumen.bin",
         mime_type: docMsg.mimetype || "application/octet-stream",
         data_b64: buffer.toString("base64"),
       };
@@ -208,7 +236,6 @@ async function startSocket() {
     }
   });
 
-  // Sync recent historical messages on first link into Python's SQLite RAG DB
   sock.ev.on("messaging-history.set", async ({ messages }) => {
     if (!Array.isArray(messages) || messages.length === 0) return;
     const batch = [];
@@ -247,9 +274,21 @@ async function startSocket() {
 
     for (const waMsg of messages) {
       try {
-        if (!waMsg?.message || waMsg.key?.fromMe) continue;
+        if (!waMsg?.message) continue;
         const chatJid = waMsg.key?.remoteJid || "";
         if (!chatJid || chatJid === "status@broadcast" || chatJid.endsWith("@newsletter")) continue;
+
+        // Handle message delete/revoke so deleted links & files are purged from SQLite/bucket
+        const protoMsg = waMsg.message?.protocolMessage;
+        if (protoMsg && Number(protoMsg.type) === 0 && protoMsg.key?.id) {
+          await postToBot("/internal/wa/revoke", {
+            chat_jid: chatJid,
+            message_id: protoMsg.key.id,
+          }).catch(() => {});
+          continue;
+        }
+
+        if (waMsg.key?.fromMe) continue;
 
         const isGroup = chatJid.endsWith("@g.us");
         const senderJid = waMsg.key?.participant || chatJid;
@@ -288,20 +327,14 @@ async function startSocket() {
         await sock.sendPresenceUpdate("composing", chatJid).catch(() => {});
         const quoteOpts = isGroup ? { quoted: waMsg } : {};
         const attachments = Array.isArray(result.attachments) ? result.attachments : [];
+        const replyText = result.text ? String(result.text).trim() : "";
 
-        if (result.text && String(result.text).trim()) {
-          await sock.sendMessage(chatJid, { text: String(result.text).trim() }, quoteOpts);
-        }
-
-        for (const outAtt of attachments) {
-          if (!outAtt?.data_b64) continue;
+        // Single-bubble optimization: if there is exactly 1 file/image and a short reply, combine into 1 caption
+        if (attachments.length === 1 && replyText && replyText.length <= 700 && attachments[0]?.data_b64) {
+          const outAtt = attachments[0];
           const buf = Buffer.from(outAtt.data_b64, "base64");
           if (outAtt.is_image) {
-            await sock.sendMessage(
-              chatJid,
-              { image: buf, caption: outAtt.caption || "" },
-              quoteOpts
-            );
+            await sock.sendMessage(chatJid, { image: buf, caption: replyText }, quoteOpts);
           } else {
             await sock.sendMessage(
               chatJid,
@@ -309,10 +342,37 @@ async function startSocket() {
                 document: buf,
                 mimetype: outAtt.mime_type || "application/octet-stream",
                 fileName: outAtt.filename || "dokumen",
-                caption: outAtt.caption || "",
+                caption: replyText,
               },
               quoteOpts
             );
+          }
+        } else {
+          if (replyText) {
+            await sock.sendMessage(chatJid, { text: replyText }, quoteOpts);
+          }
+
+          for (const outAtt of attachments) {
+            if (!outAtt?.data_b64) continue;
+            const buf = Buffer.from(outAtt.data_b64, "base64");
+            if (outAtt.is_image) {
+              await sock.sendMessage(
+                chatJid,
+                { image: buf, caption: outAtt.caption || "" },
+                quoteOpts
+              );
+            } else {
+              await sock.sendMessage(
+                chatJid,
+                {
+                  document: buf,
+                  mimetype: outAtt.mime_type || "application/octet-stream",
+                  fileName: outAtt.filename || "dokumen",
+                  caption: outAtt.caption || "",
+                },
+                quoteOpts
+              );
+            }
           }
         }
         await sock.sendPresenceUpdate("paused", chatJid).catch(() => {});

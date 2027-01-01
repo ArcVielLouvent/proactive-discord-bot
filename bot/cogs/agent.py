@@ -12,6 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from bot.services.artifact_store import create_any_file_async
 from bot.services.doc_reader import MAX_UPLOAD_BYTES, ParsedDocument, parse_document_bytes
 from bot.services.file_generator import ALLOWED_EXTENSIONS, create_file_async
 from bot.services.llm import (
@@ -65,15 +66,7 @@ def resolve_authorized_discord_scope(
     author: Any,
     requested_channel: str = "",
 ) -> tuple[Any | None, str | None, str | None]:
-    """Resolve target Discord channel & RAG scope with strict same-server + user permission enforcement.
-
-    Security boundaries:
-    - Default (no `requested_channel`): strictly stays on `current_channel`.
-    - Cross-server: IMPOSSIBLE (only inspects channels/threads belonging to `guild` and verifies `target.guild.id == guild.id`).
-    - DM: IMPOSSIBLE to query any guild channel.
-    - Same-server cross-channel: ONLY allowed when explicitly named AND both `author` and `guild.me`
-      hold `view_channel` + `read_message_history` on the target channel (prevents reading private/admin channels).
-    """
+    """Resolve target Discord channel & RAG scope with strict same-server + user permission enforcement."""
     current_id = getattr(current_channel, "id", 0)
     current_scope = make_discord_scope(guild.id if guild else None, current_id)
 
@@ -81,7 +74,6 @@ def resolve_authorized_discord_scope(
     if raw_req.lower() in _CURRENT_CHANNEL_ALIASES:
         return current_channel, current_scope, None
 
-    # Allow naming the current channel itself
     current_name = getattr(current_channel, "name", "")
     if current_name and _normalize_channel_name(raw_req) == _normalize_channel_name(current_name):
         return current_channel, current_scope, None
@@ -93,7 +85,6 @@ def resolve_authorized_discord_scope(
             "Demi privasi, di DM aku hanya bisa mengakses memori dan dokumen dari DM ini saja (tidak bisa membaca channel server).",
         )
 
-    # Search STRICTLY within this guild (NEVER global bot.get_channel)
     target: Any | None = None
     id_match = re.search(r"\d{15,22}", raw_req)
     if id_match:
@@ -120,7 +111,6 @@ def resolve_authorized_discord_scope(
                     target = ch
                     break
 
-    # Verify target strictly belongs to this exact guild (prevents any cross-server ID spoofing)
     target_guild = getattr(target, "guild", None) if target is not None else None
     if target is None or target_guild is None or getattr(target_guild, "id", None) != guild.id:
         return (
@@ -130,7 +120,6 @@ def resolve_authorized_discord_scope(
             "Demi privasi, aku tidak bisa mengakses channel dari server lain.",
         )
 
-    # Enforce Discord RBAC: requester MUST have view_channel + read_message_history on target channel
     perms_for = getattr(target, "permissions_for", None)
     if callable(perms_for):
         try:
@@ -142,7 +131,6 @@ def resolve_authorized_discord_scope(
             and getattr(author_perms, "view_channel", False)
             and getattr(author_perms, "read_message_history", False)
         ):
-            # Intentionally generic message so existence of hidden/private channels is not leaked
             return (
                 None,
                 None,
@@ -166,7 +154,7 @@ def resolve_authorized_discord_scope(
 
 
 class AgentCog(commands.Cog):
-    """Yume's LLM tool-calling orchestrator for RAG, Doc Analysis, Skills, Learning, Images, Music & Server Mgmt."""
+    """Yume's LLM tool-calling orchestrator for RAG, Artifact Bucket, Doc Analysis, Skills, Learning, Images, Music & Server Mgmt."""
 
     def __init__(self, bot: ProactiveBot) -> None:
         self.bot = bot
@@ -230,7 +218,7 @@ class AgentCog(commands.Cog):
         message: discord.Message,
         scope_id: str,
     ) -> tuple[list[ParsedDocument], list[str]]:
-        """Download, parse, and index up to 3 Discord attachments into this channel's isolated RAG store."""
+        """Download, archive into Artifact Bucket, parse, and index up to 3 Discord attachments."""
         parsed_docs: list[ParsedDocument] = []
         errors: list[str] = []
 
@@ -242,6 +230,17 @@ class AgentCog(commands.Cog):
                 continue
             try:
                 raw_bytes = await att.read()
+                await asyncio.to_thread(
+                    self.bot.artifacts.save_artifact,
+                    platform="discord",
+                    scope_id=scope_id,
+                    filename=att.filename,
+                    raw_bytes=raw_bytes,
+                    mime_type=att.content_type or "",
+                    source_type="upload",
+                    uploaded_by=message.author.display_name,
+                    external_id=str(message.id),
+                )
                 parsed = await asyncio.to_thread(
                     parse_document_bytes,
                     att.filename,
@@ -262,7 +261,7 @@ class AgentCog(commands.Cog):
                         char_count=parsed.char_count,
                     )
                     logger.info(
-                        "Dokumen Discord terindeks di RAG (%s): %s (%d chunks)",
+                        "Dokumen Discord tersimpan di bucket & RAG (%s): %s (%d chunks)",
                         scope_id,
                         parsed.filename,
                         len(parsed.chunks),
@@ -423,6 +422,16 @@ class AgentCog(commands.Cog):
             subtitle=f"Rangkuman otomatis ({period_label}, {msg_count} pesan)",
             theme="ocean",
         )
+        await asyncio.to_thread(
+            self.bot.artifacts.save_artifact,
+            platform="discord",
+            scope_id=scope_id,
+            filename=generated.filename,
+            raw_bytes=generated.content_bytes,
+            mime_type=generated.mime_type,
+            source_type="generated",
+            uploaded_by=self.bot.settings.bot_name,
+        )
         dfile = discord.File(fp=io.BytesIO(generated.content_bytes), filename=generated.filename)
         return (
             f"Ini ya! Ringkasan dari **{target_name_label}** ({period_label}, {msg_count} pesan) sudah aku siapkan (`{generated.filename}`):",
@@ -531,7 +540,6 @@ class AgentCog(commands.Cog):
         channel_name = getattr(channel, "name", "dm")
         scope_id = make_discord_scope(guild.id if guild else None, channel_id)
 
-        # Pull recent strictly-scoped history ONLY for this channel (no automatic cross-channel leak)
         recent_rows = await asyncio.to_thread(
             self.bot.rag_memory.get_recent_messages,
             scope_id,
@@ -556,6 +564,7 @@ class AgentCog(commands.Cog):
             preloaded_skills=preloaded_prompt,
             rag_context=rag_context,
             platform="discord",
+            tz_offset_hours=self.bot.settings.tz_offset_hours,
         )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -566,13 +575,14 @@ class AgentCog(commands.Cog):
                 else recent_rows
             )
             for row in hist_slice[-10:]:
-                role = "assistant" if row.is_bot else "user"
-                content = row.content if row.is_bot else f"[{row.author_name}]: {row.content}"
-                messages.append({"role": role, "content": content})
+                if row.is_bot:
+                    messages.append({"role": "assistant", "content": row.content})
+                else:
+                    messages.append({"role": "user", "content": f"[Konteks sebelumnya — {row.author_name}]: {row.content}"})
         else:
             messages.extend(self.bot.memory.get(channel_id))
 
-        turn_parts = [f"[{author.display_name}]: {user_text}"]
+        turn_parts = [f"[PESAN AKTIF dari {author.display_name} — jawab langsung pesan ini]: {user_text}"]
         image_uris: list[str] = []
         for pdoc in parsed_docs or []:
             if pdoc.is_image and pdoc.image_data_uri:
@@ -581,7 +591,7 @@ class AgentCog(commands.Cog):
             else:
                 warn_txt = f"\nCatatan: {' '.join(pdoc.warnings)}" if pdoc.warnings else ""
                 turn_parts.append(
-                    f"[Lampiran Dokumen Baru Terindeks: {pdoc.summary}{warn_txt}]\n\n"
+                    f"[Lampiran Dokumen Baru Tersimpan di Bucket & RAG: {pdoc.summary}{warn_txt}]\n\n"
                     f"Isi dokumen:\n{pdoc.preview_text}"
                 )
         for derr in doc_errors or []:
@@ -640,12 +650,11 @@ class AgentCog(commands.Cog):
 
                 if fn_name == "list_skills":
                     matched = self.bot.skills.list_skills(str(args.get("query", "")))
-                    if not matched:
-                        tool_out = "Tidak ada skill yang cocok."
-                    else:
-                        tool_out = "\n".join(
-                            f"- {sk.skill_id} [{sk.source_repo}]: {sk.description}" for sk in matched
-                        )
+                    tool_out = (
+                        "Tidak ada skill yang cocok."
+                        if not matched
+                        else "\n".join(f"- {sk.skill_id} [{sk.source_repo}]: {sk.description}" for sk in matched)
+                    )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
 
                 elif fn_name == "load_skill":
@@ -751,11 +760,149 @@ class AgentCog(commands.Cog):
                             if not docs
                             else f"[Dokumen di {ch_label}]\n"
                             + "\n".join(
-                                f"- `{d.filename}` ({d.file_type.upper()}, {d.page_count} bagian, diunggah oleh {d.uploaded_by})"
+                                f"- `{d.filename}` ({d.file_type.upper()}, {d.page_count} bagian, oleh {d.uploaded_by})"
                                 for d in docs
                             )
                         )
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "list_saved_links":
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
+                    )
+                    if scope_err or not target_scope:
+                        tool_out = scope_err or "Akses ditolak."
+                    else:
+                        links = await asyncio.to_thread(
+                            self.bot.rag_memory.list_saved_links,
+                            target_scope,
+                            query=str(args.get("query", "")),
+                            limit=int(args.get("limit", 25)),
+                        )
+                        ch_label = f"#{getattr(target_ch, 'name', 'channel')}"
+                        tool_out = (
+                            f"Belum ada link yang tersimpan di {ch_label}."
+                            if not links
+                            else f"[Link tersimpan di {ch_label}]\n"
+                            + "\n".join(f"- {lk.label} (oleh {lk.sender_name}): {lk.url}" for lk in links)
+                        )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "list_artifacts":
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
+                    )
+                    if scope_err or not target_scope:
+                        tool_out = scope_err or "Akses ditolak."
+                    else:
+                        arts = await asyncio.to_thread(
+                            self.bot.rag_memory.list_artifacts,
+                            target_scope,
+                            query=str(args.get("query", "")),
+                            limit=30,
+                        )
+                        ch_label = f"#{getattr(target_ch, 'name', 'channel')}"
+                        tool_out = (
+                            f"Belum ada file di Artifact Bucket {ch_label}."
+                            if not arts
+                            else f"[Artifact Bucket di {ch_label}]\n"
+                            + "\n".join(
+                                f"- #{a.id} `{a.filename}` ({a.file_type.upper()}, {max(1, a.size_bytes // 1024)} KB, "
+                                f"{a.source_type}, oleh {a.uploaded_by or 'Yume'})"
+                                for a in arts
+                            )
+                        )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out})
+
+                elif fn_name == "send_artifact":
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
+                    )
+                    if scope_err or not target_scope:
+                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": scope_err or "Akses ditolak."})
+                        continue
+                    requested = [str(x).strip() for x in (args.get("files") or []) if str(x).strip()][:4]
+                    dfiles: list[discord.File] = []
+                    sent_names: list[str] = []
+                    missing_names: list[str] = []
+                    for ident in requested:
+                        res = await asyncio.to_thread(self.bot.artifacts.read_artifact, target_scope, ident)
+                        if res is None:
+                            missing_names.append(ident)
+                            continue
+                        art, raw_bytes = res
+                        dfiles.append(discord.File(fp=io.BytesIO(raw_bytes), filename=art.filename))
+                        sent_names.append(art.filename)
+                    if dfiles:
+                        note = f" (tidak ditemukan: {', '.join(missing_names)})" if missing_names else ""
+                        reply_text = f"Ini ya file dari arsip: {', '.join(f'`{n}`' for n in sent_names)}{note}"
+                        await self._send_reply(channel=channel, reply_to=reply_to, content=reply_text, files=dfiles)
+                        await _save_bot_reply(reply_text)
+                        return
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": f"File tidak ditemukan di bucket: {', '.join(missing_names or ['(kosong)'])}.",
+                        }
+                    )
+
+                elif fn_name == "bundle_artifacts":
+                    target_ch, target_scope, scope_err = resolve_authorized_discord_scope(
+                        guild=guild,
+                        current_channel=channel,
+                        author=author,
+                        requested_channel=str(args.get("channel", "")),
+                    )
+                    if scope_err or not target_scope:
+                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": scope_err or "Akses ditolak."})
+                        continue
+                    mode = str(args.get("mode", "zip")).strip().lower()
+                    req_files = [str(x).strip() for x in (args.get("files") or []) if str(x).strip()] or None
+                    out_name = str(args.get("output_filename") or "").strip()
+                    try:
+                        if mode == "merge_pdf":
+                            merged_file, merged_names, skipped = await self.bot.artifacts.merge_pdfs_async(
+                                platform="discord",
+                                scope_id=target_scope,
+                                identifiers=req_files,
+                                output_filename=out_name or "gabungan_dokumen.pdf",
+                            )
+                            dfile = discord.File(fp=io.BytesIO(merged_file.content_bytes), filename=merged_file.filename)
+                            skip_note = f"\n*(Dilewati: {', '.join(skipped)})*" if skipped else ""
+                            reply_text = (
+                                f"Sudah digabung ya! **{len(merged_names)} file PDF** digabung menjadi **`{merged_file.filename}`**:\n"
+                                + "\n".join(f"- {n}" for n in merged_names)
+                                + skip_note
+                            )
+                        else:
+                            zip_file, included = await self.bot.artifacts.zip_artifacts_async(
+                                platform="discord",
+                                scope_id=target_scope,
+                                identifiers=req_files,
+                                output_filename=out_name or "arsip_dokumen.zip",
+                            )
+                            dfile = discord.File(fp=io.BytesIO(zip_file.content_bytes), filename=zip_file.filename)
+                            reply_text = (
+                                f"Sudah dikemas ya! **{len(included)} file** dijadikan **`{zip_file.filename}`**:\n"
+                                + "\n".join(f"- {n}" for n in included)
+                            )
+                        await self._send_reply(channel=channel, reply_to=reply_to, content=reply_text, file=dfile)
+                        await _save_bot_reply(reply_text)
+                        return
+                    except Exception as exc:
+                        messages.append(
+                            {"role": "tool", "tool_call_id": tc.id, "content": f"Gagal menggabungkan artifact: {exc}"}
+                        )
 
                 elif fn_name == "render_learning_card":
                     try:
@@ -834,7 +981,7 @@ class AgentCog(commands.Cog):
 
                 elif fn_name == "generate_file":
                     req_images = args.get("images") or []
-                    generated = await create_file_async(
+                    generated = await create_any_file_async(
                         filename=str(args.get("filename", "dokumen.pdf")),
                         content=str(args.get("content", "")),
                         title=args.get("title"),
@@ -847,6 +994,16 @@ class AgentCog(commands.Cog):
                         slides=args.get("slides"),
                         images=req_images,
                         charts=args.get("charts"),
+                    )
+                    await asyncio.to_thread(
+                        self.bot.artifacts.save_artifact,
+                        platform="discord",
+                        scope_id=scope_id,
+                        filename=generated.filename,
+                        raw_bytes=generated.content_bytes,
+                        mime_type=generated.mime_type,
+                        source_type="generated",
+                        uploaded_by=self.bot.settings.bot_name,
                     )
                     logger.info(
                         "File dibuat: %s | engine=%s | theme=%s | images=%d | charts=%d",
@@ -1065,10 +1222,14 @@ class AgentCog(commands.Cog):
             return
 
         is_dm = message.guild is None
+        scope_id = make_discord_scope(message.guild.id if message.guild else None, message.channel.id)
+
+        # Even if not directly triggering Yume, archive/index guild attachments quietly into this channel's bucket
         if not is_dm and not self.is_direct_trigger(message):
+            if message.attachments:
+                asyncio.create_task(self._ingest_discord_attachments(message=message, scope_id=scope_id))
             return
 
-        scope_id = make_discord_scope(message.guild.id if message.guild else None, message.channel.id)
         bot_name = self.bot.settings.bot_name
         user_text = _strip_bot_mention(message.content, self.bot.user.id, bot_name)
 
@@ -1092,9 +1253,9 @@ class AgentCog(commands.Cog):
 
         if not user_text and not message.attachments:
             await message.reply(
-                f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa kirim dokumen/gambar apa pun untuk aku analisis, "
-                "minta ajarin sesuatu secara terstruktur (termasuk kartu Kanji), cari gambar web/Fandom, putar musik, "
-                "bikinin file berdesain (.pdf/.docx/.xlsx/.pptx), atau kelola channel server."
+                f"Hai! Aku {bot_name} ✨ Ada yang bisa aku bantu? Kamu bisa kirim dokumen/gambar apa pun untuk aku simpan & analisis, "
+                "minta gabungkan PDF, ajarin sesuatu secara terstruktur (termasuk kartu Kanji), cari gambar web/Fandom, putar musik, "
+                "bikinin file (.pdf/.docx/.xlsx/.pptx/.py/.js), atau kelola channel server."
             )
             return
 
@@ -1156,7 +1317,7 @@ class AgentCog(commands.Cog):
 
     @app_commands.command(
         name="ask",
-        description="Ngobrol atau minta bantuan Yume (analisis dokumen, belajar/Kanji, gambar web, musik, server).",
+        description="Ngobrol atau minta bantuan Yume (analisis dokumen, arsip/PDF, belajar/Kanji, musik, server).",
     )
     @app_commands.describe(prompt="Permintaan kamu untuk Yume dalam bahasa alami")
     async def slash_ask(self, interaction: discord.Interaction, prompt: str) -> None:
