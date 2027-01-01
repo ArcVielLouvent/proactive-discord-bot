@@ -36,7 +36,7 @@ ALONE_DISCONNECT_SECONDS = 15.0
 IDLE_DISCONNECT_SECONDS = 180.0
 CHECKPOINT_INTERVAL_SECONDS = 5.0
 MAX_RESUME_AGE_SECONDS = 600.0  # Auto-resume only if bot was down < 10 minutes
-VOICE_CONNECT_TIMEOUT_SECONDS = 20.0
+VOICE_CONNECT_TIMEOUT_SECONDS = 25.0
 _YT_MIX_ID_RE = re.compile(r"^RD(?:AMVM|CLAK5uy_|MM|EM)?([A-Za-z0-9_-]{11})$")
 
 
@@ -44,7 +44,7 @@ class YumePlayer(wavelink.Player):
     """Wavelink Player subclass fixing two upstream issues:
     1. Race condition when Discord sends VOICE_SERVER_UPDATE before VOICE_STATE_UPDATE
        (upstream on_voice_state_update sets session_id/channel_id without calling _dispatch_voice_update).
-    2. Silent disconnect + 30s hang when Lavalink rejects _update_player (now logs exact error and fails fast).
+    2. Silent disconnect + 30s hang when Lavalink rejects _update_player (retries once on transient 500, logs exact error, fails fast).
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -85,47 +85,60 @@ class YumePlayer(wavelink.Player):
         if resolved_channel_id:
             voice_payload["channelId"] = resolved_channel_id
 
-        try:
-            await self.node._update_player(self.guild.id, data={"voice": voice_payload})  # type: ignore[arg-type]
-        except Exception as exc:
-            err_str = str(exc)
-            logger.error(
-                "Lavalink voice update gagal di guild %s (channelId=%s): %s",
-                self.guild.id,
-                resolved_channel_id,
-                err_str,
-            )
-            # Compatibility fallback for older Lavalink < 4.2 that rejects channelId
-            if "channelId" in voice_payload and any(
-                k in err_str.lower() for k in ("400", "bad request", "unrecognized", "unknown property")
-            ):
-                try:
-                    await self.node._update_player(
-                        self.guild.id,
-                        data={"voice": {"sessionId": session_id, "token": token, "endpoint": endpoint}},  # type: ignore[arg-type]
-                    )
-                    self.last_voice_error = ""
-                    self._connected = True
-                    self._connection_event.set()
-                    logger.warning(
-                        "Lavalink voice update berhasil tanpa channelId (disarankan `docker compose pull lavalink` ke v4.3+)."
-                    )
-                    return
-                except Exception as exc2:
-                    err_str = str(exc2)
-                    logger.error("Lavalink voice update fallback gagal di guild %s: %s", self.guild.id, err_str)
-
-            self.last_voice_error = err_str[:240]
+        err_str = ""
+        for attempt in range(2):
             try:
-                await self.disconnect()
-            except Exception:
-                pass
-            # Unblock connect() immediately instead of waiting 30s for ChannelTimeoutException
-            self._connection_event.set()
-        else:
-            self.last_voice_error = ""
-            self._connected = True
-            self._connection_event.set()
+                await self.node._update_player(self.guild.id, data={"voice": voice_payload})  # type: ignore[arg-type]
+                self.last_voice_error = ""
+                self._connected = True
+                self._connection_event.set()
+                return
+            except Exception as exc:
+                err_str = str(exc)
+                lower_err = err_str.lower()
+                is_transient_500 = any(k in lower_err for k in ("status=500", "status=502", "status=503", "timeout"))
+                if is_transient_500 and attempt == 0:
+                    logger.warning(
+                        "Lavalink voice update percobaan 1 gagal (%s), mencoba ulang dalam 1 detik...",
+                        err_str[:160],
+                    )
+                    await asyncio.sleep(1.0)
+                    continue
+
+                logger.error(
+                    "Lavalink voice update gagal di guild %s (channelId=%s): %s",
+                    self.guild.id,
+                    resolved_channel_id,
+                    err_str,
+                )
+                # Compatibility fallback for older Lavalink < 4.2 that rejects channelId
+                if "channelId" in voice_payload and any(
+                    k in lower_err for k in ("400", "bad request", "unrecognized", "unknown property")
+                ):
+                    try:
+                        await self.node._update_player(
+                            self.guild.id,
+                            data={"voice": {"sessionId": session_id, "token": token, "endpoint": endpoint}},  # type: ignore[arg-type]
+                        )
+                        self.last_voice_error = ""
+                        self._connected = True
+                        self._connection_event.set()
+                        logger.warning(
+                            "Lavalink voice update berhasil tanpa channelId (disarankan `docker compose pull lavalink` ke v4.3+)."
+                        )
+                        return
+                    except Exception as exc2:
+                        err_str = str(exc2)
+                        logger.error("Lavalink voice update fallback gagal di guild %s: %s", self.guild.id, err_str)
+                break
+
+        self.last_voice_error = err_str[:240]
+        try:
+            await self.disconnect()
+        except Exception:
+            pass
+        # Unblock connect() immediately instead of waiting 25-30s for ChannelTimeoutException
+        self._connection_event.set()
 
 
 def build_direct_url_candidates(url: str) -> list[str]:
@@ -801,7 +814,7 @@ class MusicCog(commands.Cog):
             logger.exception("Gagal terhubung ke Voice Channel")
             return (
                 f"Maaf ya, aku gagal terhubung ke Voice Channel `{voice_channel.name}`: `{str(exc)[:220]}`.\n"
-                "Coba cek `docker compose logs --tail=30 lavalink` atau pastikan image Lavalink sudah versi terbaru (`4.3+`)."
+                "Coba cek `docker compose logs --tail=30 lavalink` atau pastikan konfigurasi timeout Lavalink sudah diperbarui."
             )
 
         duration = format_duration(playable.length)
@@ -869,7 +882,7 @@ class MusicCog(commands.Cog):
                     logger.exception("Gagal terhubung ke Voice Channel untuk playlist")
                     return (
                         f"Maaf ya, aku gagal terhubung ke Voice Channel `{voice_channel.name}`: `{str(exc)[:220]}`.\n"
-                        "Coba cek `docker compose logs --tail=30 lavalink` atau pastikan image Lavalink sudah versi terbaru (`4.3+`)."
+                        "Coba cek `docker compose logs --tail=30 lavalink` atau pastikan konfigurasi timeout Lavalink sudah diperbarui."
                     ), None
                 added = await player.queue.put_wait(tracks)
                 if not player.playing and not player.queue.is_empty:
