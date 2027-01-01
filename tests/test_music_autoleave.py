@@ -9,11 +9,11 @@ from bot.cogs.agent import detect_direct_music_shortcut
 from bot.cogs.music import (
     MusicCog,
     build_direct_url_candidates,
+    build_fallback_query,
     classify_track_exception,
     clean_fallback_title,
     count_human_members,
-    extract_artist_and_track_from_title,
-    extract_exception_details,
+    extract_exception_text,
     score_fallback_candidate,
 )
 
@@ -22,15 +22,15 @@ def _make_member(member_id: int, *, is_bot: bool = False):
     return SimpleNamespace(id=member_id, bot=is_bot)
 
 
-def test_classify_track_exception_cause_and_cjk_fallback_scoring() -> None:
-    short, combined = extract_exception_details(
+def test_classify_track_exception_cause_extraction_and_japanese_fallback_query() -> None:
+    full_txt, display = extract_exception_text(
         {
             "message": "Something broke when playing the track.",
             "cause": "dev.lavalink.youtube.cipher.ScriptExtractionException: Must find sig function",
         }
     )
-    assert "ScriptExtractionException" in short
-    assert classify_track_exception(combined) == "cipher_error"
+    assert classify_track_exception(full_txt) == "cipher_error"
+    assert "ScriptExtractionException" in display
 
     assert (
         classify_track_exception(
@@ -41,45 +41,41 @@ def test_classify_track_exception_cause_and_cjk_fallback_scoring() -> None:
     )
     assert classify_track_exception("Sign in to confirm you're not a bot") == "bot_check"
     assert classify_track_exception("This video is age-restricted") == "age_or_private"
+
+    # VEVO suffix must be stripped and never appended back when artist is already in title
     assert clean_fallback_title("back number - 花束 (full)") == "back number - 花束"
+    clean_t, clean_q = build_fallback_query("back number - 花束 (full)", "BackNumberVEVO")
+    assert clean_t == "back number - 花束"
+    assert clean_q == "back number 花束"
+    assert "vevo" not in clean_q.lower()
 
-    # Must NOT pollute artist with 'BackNumberVEVO' when title already has 'back number - 花束'
-    artist, song = extract_artist_and_track_from_title("back number - 花束 (full)", "BackNumberVEVO")
-    assert artist == "back number"
-    assert song == "花束"
-
-    # Fan lyrics upload on YouTube or SoundCloud must score high despite different channel name
-    fan_mirror = SimpleNamespace(
-        title="back number - 花束 (歌詞付き)",
-        author="JPOP Lyrics Channel",
-        length=286_000,
+    # Unicode/Japanese scorer matches Japanese lyrics upload & penalizes blocked VEVO channel
+    s_mirror = score_fallback_candidate(
+        cand_title="【歌詞】花束 / back number (full audio)",
+        cand_author="J-Pop Lyrics",
+        cand_length_ms=286_000,
+        target_title="back number - 花束",
+        target_author="BackNumberVEVO",
+        target_length_ms=288_000,
+        blocked_author_raw="BackNumberVEVO",
+        avoid_official_label=True,
     )
-    sc_preview = SimpleNamespace(
-        title="back number - 花束",
-        author="back number",
-        length=30_000,
+    s_vevo = score_fallback_candidate(
+        cand_title="back number - 花束 (short ver.)",
+        cand_author="BackNumberVEVO",
+        cand_length_ms=140_000,
+        target_title="back number - 花束",
+        target_author="BackNumberVEVO",
+        target_length_ms=288_000,
+        blocked_author_raw="BackNumberVEVO",
+        avoid_official_label=True,
     )
-    score_fan = score_fallback_candidate(
-        fan_mirror,
-        artist=artist,
-        track=song,
-        orig_title="back number - 花束 (full)",
-        orig_length_ms=288_000,
-        prefer_different_author="backnumbervevo",
-    )
-    score_prev = score_fallback_candidate(
-        sc_preview,
-        artist=artist,
-        track=song,
-        orig_title="back number - 花束 (full)",
-        orig_length_ms=288_000,
-    )
-    assert score_fan >= 0.85
-    assert score_prev < score_fan
+    assert s_mirror >= 0.70
+    assert s_mirror > s_vevo
 
 
 @pytest.mark.asyncio
-async def test_geo_blocked_vevo_track_falls_back_to_non_vevo_youtube_mirror(
+async def test_geoblocked_japanese_vevo_track_falls_back_to_non_vevo_mirror(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -90,36 +86,35 @@ async def test_geo_blocked_vevo_track_falls_back_to_non_vevo_youtube_mirror(
     guild = SimpleNamespace(id=55)
     player = SimpleNamespace(guild=guild, channel=vc_channel, play=AsyncMock())
 
-    blocked_vevo = SimpleNamespace(
-        identifier="vevoBlocked1",
+    blocked = SimpleNamespace(
+        identifier="vevo_blocked_1",
         title="back number - 花束 (full)",
         author="BackNumberVEVO",
-        uri="https://www.youtube.com/watch?v=vevoBlocked1",
+        uri="https://www.youtube.com/watch?v=vevo_blocked_1",
         source="youtube",
         length=288_000,
     )
-    fan_upload = SimpleNamespace(
-        identifier="fanMirror99",
-        title="back number - 花束 歌詞",
-        author="Neko Music",
-        uri="https://www.youtube.com/watch?v=fanMirror99",
+    mirror = SimpleNamespace(
+        identifier="yt_mirror_99",
+        title="花束 / back number 歌詞付き",
+        author="Music Archive",
+        uri="https://www.youtube.com/watch?v=yt_mirror_99",
         source="youtube",
         length=287_000,
     )
 
-    async def _fake_search(queries, *, exclude_ids, min_length_ms=0, exclude_author_lower="", max_pool=16):
-        if any(q.startswith("scsearch:") for q in queries):
-            return []
-        assert exclude_author_lower == "backnumbervevo"
+    async def _fake_search(queries, *, exclude_ids, min_length_ms=0):
         assert all("vevo" not in q.lower() for q in queries)
-        return [fan_upload]
+        if any(q.startswith("scsearch:") for q in queries):
+            return []  # Simulate SoundCloud having only 30s Go+ previews filtered out
+        return [mirror]
 
     monkeypatch.setattr(cog, "_search_fallback_candidates", _fake_search)
 
-    chosen, label = await cog._try_track_fallback(player, blocked_vevo, err_kind="geo_blocked")  # type: ignore[arg-type]
-    assert chosen is fan_upload
+    chosen, label = await cog._try_track_fallback(player, blocked, err_kind="geo_blocked")  # type: ignore[arg-type]
+    assert chosen is mirror
     assert label == "YouTube alternatif"
-    player.play.assert_awaited_once_with(fan_upload, replace=True)
+    player.play.assert_awaited_once_with(mirror, replace=True)
 
 
 def test_direct_music_shortcut_and_youtube_mix_fallback() -> None:

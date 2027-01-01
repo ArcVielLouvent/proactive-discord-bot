@@ -36,52 +36,51 @@ ALONE_DISCONNECT_SECONDS = 15.0
 IDLE_DISCONNECT_SECONDS = 180.0
 CHECKPOINT_INTERVAL_SECONDS = 5.0
 MAX_RESUME_AGE_SECONDS = 600.0  # Auto-resume only if bot was down < 10 minutes
-NEAR_EOF_SKIP_MS = 10_000  # Skip directly to next track if <10s left on restart (avoids seek-near-EOF crash)
 VOICE_CONNECT_TIMEOUT_SECONDS = 25.0
 FALLBACK_TTL_SECONDS = 300.0
-MAX_FALLBACK_HOPS = 3
-
 _YT_MIX_ID_RE = re.compile(r"^RD(?:AMVM|CLAK5uy_|MM|EM)?([A-Za-z0-9_-]{11})$")
 _NOISY_TITLE_TAG_RE = re.compile(
     r"\s*[\(\[【「]\s*(?:full(?:\s+ver\.?)?|official\s*(?:music\s*)?(?:video|mv|pv|audio|lyric(?:s)?)|"
-    r"m/?v|p/?v|hd|hq|4k|lyrics?|color\s*coded(?:\s+lyrics?)?|sub\s*\w+|audio|short\s*ver\.?)\s*[\)\]】」]",
+    r"m/?v|p/?v|hd|hq|4k|lyrics?|color\s*coded|sub\s*\w+|audio)\s*[\)\]】」]",
     re.IGNORECASE,
 )
 _AUTHOR_SUFFIX_RE = re.compile(
-    r"(?:\s*-\s*topic|\s*vevo|\s+official(?:\s+channel)?|\s+channel|\s+music)\s*$",
+    r"(?:\s*-\s*topic|\s*vevo|\s+official(?:\s+(?:youtube\s+)?channel)?|\s+channel)\s*$",
     re.IGNORECASE,
 )
-_UNICODE_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+")
-_DERIVATIVE_WORDS = (
-    "cover",
-    "remix",
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+")
+_FALLBACK_BAD_KEYWORDS = (
+    "short ver",
+    "teaser",
+    "trailer",
+    "preview",
     "nightcore",
-    "slowed",
     "sped up",
-    "8d",
+    "slowed",
+    "8d audio",
+    "1 hour",
+    "1時間",
     "karaoke",
     "instrumental",
     "off vocal",
     "piano ver",
-    "guitar ver",
-    "music box",
-    "オルゴール",
-    "歌ってみた",
-    "カラオケ",
-    "弾いてみた",
 )
 
 
 def _clean_author(author: str) -> str:
-    """Clean channel suffixes like '- Topic', 'VEVO', 'Official' so queries & scoring stay accurate."""
-    raw = (author or "").strip()
-    if not raw:
-        return ""
-    cleaned = _AUTHOR_SUFFIX_RE.sub("", raw).strip()
-    # Split camel-case channel names like "BackNumber" -> "Back Number" only if no spaces
-    if cleaned and " " not in cleaned and re.search(r"[a-z][A-Z]", cleaned):
-        cleaned = re.sub(r"([a-z])([A-Z])", r"\1 \2", cleaned)
-    return cleaned.strip() or raw
+    """Strip YouTube channel boilerplate like 'VEVO', '- Topic', 'Official' from author names."""
+    cleaned = (author or "").strip()
+    for _ in range(2):
+        updated = _AUTHOR_SUFFIX_RE.sub("", cleaned).strip(" -|/")
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def _compact_alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", "", (text or "").lower())
 
 
 def clean_fallback_title(title: str) -> str:
@@ -91,122 +90,130 @@ def clean_fallback_title(title: str) -> str:
     return cleaned or (title or "").strip()
 
 
-def extract_artist_and_track_from_title(title: str, author: str = "") -> tuple[str, str]:
-    """Extract (artist, track_title) cleanly without polluting queries with 'BackNumberVEVO'."""
-    clean_t = clean_fallback_title(title)
-    clean_a = _clean_author(author)
+def build_fallback_query(title: str, author: str) -> tuple[str, str]:
+    """Return (clean_title, clean_search_query) without duplicating artist or appending 'VEVO'."""
+    clean_title = clean_fallback_title(title)
+    clean_author = _clean_author(author)
+    if not clean_title:
+        return "", clean_author
 
-    # Common YouTube music title format: "Artist - Song Title"
-    for sep in (" - ", " – ", " — ", " ― "):
-        if sep in clean_t:
-            left, right = clean_t.split(sep, 1)
-            left_s, right_s = left.strip(), right.strip()
-            if left_s and right_s:
-                return left_s, right_s
+    compact_title = _compact_alnum(clean_title)
+    compact_author = _compact_alnum(clean_author)
 
-    # Avoid duplicating author if already embedded in title (ignoring whitespace/case, e.g. "back number" vs "BackNumber")
-    compact_t = re.sub(r"\s+", "", clean_t.lower())
-    compact_a = re.sub(r"\s+", "", clean_a.lower())
-    if compact_a and compact_a in compact_t:
-        return "", clean_t
-    return clean_a, clean_t
+    # Normalize separators like 'back number - 花束' -> 'back number 花束' for cleaner search queries
+    query_title = re.sub(r"\s*[-–—|/]+\s*", " ", clean_title)
+    query_title = re.sub(r"\s{2,}", " ", query_title).strip()
+
+    if clean_author and compact_author and compact_author not in compact_title:
+        return clean_title, f"{query_title} {clean_author}".strip()
+    return clean_title, query_title
 
 
-def _unicode_tokens(text: str) -> list[str]:
-    return _UNICODE_TOKEN_RE.findall((text or "").lower())
-
-
-def _cjk_char_set(text: str) -> set[str]:
-    return {ch for ch in (text or "") if "\u3040" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af"}
+def unicode_music_tokens(text: str) -> set[str]:
+    """Tokenize music titles/authors while preserving Japanese/CJK/Korean scripts and bigrams."""
+    lower = (text or "").lower()
+    tokens: set[str] = set(_ASCII_TOKEN_RE.findall(lower))
+    for run in _CJK_RUN_RE.findall(lower):
+        tokens.add(run)
+        if len(run) >= 2:
+            for idx in range(len(run) - 1):
+                tokens.add(run[idx : idx + 2])
+    return tokens
 
 
 def score_fallback_candidate(
-    candidate: Any,
     *,
-    artist: str,
-    track: str,
-    orig_title: str,
-    orig_length_ms: int = 0,
-    prefer_different_author: str = "",
+    cand_title: str,
+    cand_author: str,
+    cand_length_ms: int,
+    target_title: str,
+    target_author: str,
+    target_length_ms: int,
+    blocked_author_raw: str = "",
+    avoid_official_label: bool = False,
 ) -> float:
-    """Unicode & CJK-aware similarity scorer for fallback replacements (works for Japanese/Korean/English + fan mirrors)."""
-    cand_title = str(getattr(candidate, "title", "") or "").strip()
-    cand_author = str(getattr(candidate, "author", "") or "").strip()
-    cand_len = int(getattr(candidate, "length", 0) or 0)
-    cand_haystack = f"{cand_title} {cand_author}".lower()
-    cand_compact = re.sub(r"\s+", "", cand_haystack)
+    """Unicode-aware candidate scorer specifically tuned for fallback playback recovery."""
+    target_tokens = unicode_music_tokens(target_title)
+    cand_title_tokens = unicode_music_tokens(cand_title)
+    cand_all_tokens = cand_title_tokens | unicode_music_tokens(cand_author)
 
-    if not cand_title:
+    if not target_tokens:
         return 0.0
 
-    # 1. Core track title match (supports both Latin tokens and CJK exact/character overlap)
-    track_lower = (track or "").strip().lower()
-    track_compact = re.sub(r"\s+", "", track_lower)
-    track_score = 0.0
-    if track_compact and track_compact in cand_compact:
-        track_score = 1.0
-    else:
-        t_tokens = _unicode_tokens(track_lower)
-        c_tokens = set(_unicode_tokens(cand_haystack))
-        tok_ratio = (sum(1 for t in t_tokens if t in c_tokens) / len(t_tokens)) if t_tokens else 0.0
-        t_cjk = _cjk_char_set(track_lower)
-        c_cjk = _cjk_char_set(cand_haystack)
-        cjk_ratio = (len(t_cjk & c_cjk) / len(t_cjk)) if t_cjk else 0.0
-        track_score = max(tok_ratio, cjk_ratio)
+    direct_overlap = len(target_tokens & cand_title_tokens) / len(target_tokens)
+    all_overlap = len(target_tokens & cand_all_tokens) / len(target_tokens)
+    score = 0.60 * direct_overlap + 0.25 * all_overlap
 
-    # 2. Artist match (checked against BOTH candidate title AND candidate author so fan lyric uploads score high)
-    artist_lower = (artist or "").strip().lower()
-    artist_compact = re.sub(r"\s+", "", artist_lower)
-    artist_score = 0.5
-    if artist_compact:
-        if artist_compact in cand_compact:
-            artist_score = 1.0
-        else:
-            a_tokens = _unicode_tokens(artist_lower)
-            c_tokens = set(_unicode_tokens(cand_haystack))
-            artist_score = (sum(1 for t in a_tokens if t in c_tokens) / len(a_tokens)) if a_tokens else 0.0
+    # Also reward CJK substring match directly (e.g. '花束' appearing inside '【歌詞】花束/back number')
+    target_cjk = _CJK_RUN_RE.findall((target_title or "").lower())
+    if target_cjk:
+        cand_lower_combined = f"{cand_title} {cand_author}".lower()
+        cjk_hits = sum(1 for run in target_cjk if run in cand_lower_combined)
+        score += 0.20 * (cjk_hits / len(target_cjk))
 
-    score = 0.62 * track_score + 0.23 * artist_score
+    # Artist bonus if cleaned author appears in candidate
+    clean_auth = _clean_author(target_author)
+    if clean_auth:
+        auth_compact = _compact_alnum(clean_auth)
+        if auth_compact and auth_compact in _compact_alnum(f"{cand_title} {cand_author}"):
+            score += 0.12
 
-    # 3. Duration proximity (rewards full-length match, penalizes 30s previews or 1-hour loops)
-    if orig_length_ms >= 60_000 and cand_len > 0:
-        diff_ms = abs(cand_len - orig_length_ms)
-        if diff_ms <= 20_000:
-            score += 0.15
-        elif diff_ms <= 50_000:
-            score += 0.08
-        elif cand_len <= 45_000 or cand_len > orig_length_ms * 2.5:
+    # Duration sanity checks (penalize 30s previews or 1-hour loops)
+    if target_length_ms >= 90_000 and cand_length_ms > 0:
+        if cand_length_ms <= 45_000:
+            score -= 0.60
+        elif cand_length_ms > target_length_ms * 2.2:
             score -= 0.35
+        else:
+            ratio = min(cand_length_ms, target_length_ms) / max(cand_length_ms, target_length_ms)
+            if ratio >= 0.80:
+                score += 0.08
 
-    # 4. Penalize unwanted derivative versions (cover/nightcore/karaoke) unless requested in original title
-    orig_lower = (orig_title or "").lower()
-    for word in _DERIVATIVE_WORDS:
-        if word in cand_haystack and word not in orig_lower:
-            score -= 0.18
-            break
+    # Penalize undesired variants unless user's original track had them
+    cand_lower = (cand_title or "").lower()
+    orig_lower = (target_title or "").lower()
+    for bad in _FALLBACK_BAD_KEYWORDS:
+        if bad in cand_lower and bad not in orig_lower:
+            score -= 0.25
 
-    # 5. Penalize picking the exact same geo-blocked channel again
-    if prefer_different_author and cand_author.lower() == prefer_different_author.lower():
-        score -= 0.45
+    # When recovering from geo-block, penalize the same official/VEVO/Topic channel that was blocked
+    if avoid_official_label:
+        cand_auth_lower = (cand_author or "").lower().strip()
+        blocked_lower = (blocked_author_raw or "").lower().strip()
+        if blocked_lower and cand_auth_lower == blocked_lower:
+            score -= 0.65
+        elif cand_auth_lower.endswith("vevo") or cand_auth_lower.endswith("- topic"):
+            score -= 0.35
 
     return max(0.0, min(1.0, round(score, 4)))
 
 
-def extract_exception_details(exc_info: Any) -> tuple[str, str]:
-    """Extract (short_display_reason, combined_text_for_classification) preserving Lavalink cause details."""
+def extract_exception_text(exc_info: Any) -> tuple[str, str]:
+    """Extract (full_text_for_classification, concise_display_reason) including Lavalink's `cause`."""
     if isinstance(exc_info, dict):
         msg = str(exc_info.get("message") or "").strip()
         cause = str(exc_info.get("cause") or "").strip()
+        stack = str(exc_info.get("causeStackTrace") or "").strip()
     else:
         msg = str(getattr(exc_info, "message", "") or "").strip()
         cause = str(getattr(exc_info, "cause", "") or "").strip()
+        stack = str(getattr(exc_info, "cause_stack_trace", "") or "").strip()
 
-    combined = "\n".join(part for part in (msg, cause) if part) or str(exc_info or "").strip()
-    # Prefer informative cause over Lavalink's generic "Something broke when playing the track."
-    generic_msg = msg.lower() in {"", "something broke when playing the track.", "something broke when playing the track"}
-    display_src = cause if (generic_msg and cause) else (msg or cause or combined)
-    short_display = display_src.splitlines()[0][:200] if display_src else "Sumber audio gagal dimuat"
-    return short_display, combined
+    combined = "\n".join(p for p in (msg, cause, stack[:600]) if p) or str(exc_info)
+
+    if msg.lower().startswith("something broke when playing") and cause:
+        display = cause.splitlines()[0][:200]
+    elif msg:
+        first_msg = msg.splitlines()[0][:180]
+        first_cause = cause.splitlines()[0][:120] if cause else ""
+        if first_cause and first_cause not in first_msg:
+            display = f"{first_msg} — {first_cause}"[:220]
+        else:
+            display = first_msg
+    else:
+        display = (cause or str(exc_info)).splitlines()[0][:200]
+
+    return combined, display or "Sumber audio gagal dimuat"
 
 
 def classify_track_exception(err_text: str) -> str:
@@ -290,7 +297,6 @@ class YumePlayer(wavelink.Player):
                 last_err = str(exc)
                 lower_err = last_err.lower()
 
-                # Compatibility fallback for older Lavalink < 4.2 that rejects channelId
                 if "channelId" in voice_payload and any(
                     k in lower_err for k in ("400", "bad request", "unrecognized", "unknown property")
                 ):
@@ -309,7 +315,6 @@ class YumePlayer(wavelink.Player):
                     except Exception as exc2:
                         last_err = str(exc2)
 
-                # Retry once on transient 500/timeout (e.g. e2-micro GC pause during Discord voice/DAVE handshake)
                 if attempt == 0 and any(k in lower_err for k in ("500", "502", "503", "504", "timeout")):
                     logger.warning(
                         "Lavalink voice update gagal sementara di guild %s (percobaan 1/2), mencoba ulang: %s",
@@ -478,11 +483,9 @@ class MusicCog(commands.Cog):
         *,
         exclude_ids: set[str],
         min_length_ms: int = 0,
-        exclude_author_lower: str = "",
-        max_pool: int = 16,
     ) -> list[Any]:
-        """Pool unique candidates across multiple search queries so one bad query doesn't hide good mirrors."""
-        pooled: list[Any] = []
+        """Collect deduplicated candidate tracks across multiple fallback queries."""
+        collected: list[Any] = []
         seen_ids: set[str] = set(exclude_ids)
 
         for sq in queries:
@@ -490,26 +493,24 @@ class MusicCog(commands.Cog):
                 res = await wavelink.Playable.search(sq, source=None)
                 items: list[Any] = []
                 if isinstance(res, wavelink.Playlist):
-                    items = list(res.tracks[:8])
+                    items = list(res.tracks[:10])
                 elif res:
-                    items = list(res[:8])
-                for t in items:
-                    tid = str(getattr(t, "identifier", "") or getattr(t, "uri", "") or "").strip()
+                    items = list(res[:10])
+                for track in items:
+                    tid = str(getattr(track, "identifier", "") or getattr(track, "uri", "") or "").strip()
                     if tid and tid in seen_ids:
                         continue
-                    t_len = int(getattr(t, "length", 0) or 0)
+                    t_len = int(getattr(track, "length", 0) or 0)
                     if min_length_ms > 0 and 0 < t_len < min_length_ms:
-                        continue
-                    if exclude_author_lower and str(getattr(t, "author", "") or "").strip().lower() == exclude_author_lower:
                         continue
                     if tid:
                         seen_ids.add(tid)
-                    pooled.append(t)
-                    if len(pooled) >= max_pool:
-                        return pooled
+                    collected.append(track)
+                if len(collected) >= 12:
+                    break
             except Exception as exc:
                 logger.debug("Fallback search '%s' gagal: %s", sq, exc)
-        return pooled
+        return collected
 
     async def _try_track_fallback(
         self,
@@ -518,125 +519,98 @@ class MusicCog(commands.Cog):
         *,
         err_kind: str,
     ) -> tuple[Any | None, str]:
-        """Automatically recover from geo-blocked / cipher-broken / bot-checked tracks across SoundCloud & YouTube mirrors.
+        """Automatically recover from geo-blocked / cipher-broken / bot-checked YouTube tracks.
 
-        - Properly parses 'Artist - Title' (e.g. 'back number - 花束 (full)' by 'BackNumberVEVO')
-          without polluting search queries with 'BackNumberVEVO'.
-        - Pools candidates across multiple queries and scores them with CJK-aware `score_fallback_candidate`.
-        - For geo-blocked YouTube VEVO/official uploads: excludes the blocked channel and tries non-VEVO
-          YouTube mirrors ('lyrics'/'audio') AND SoundCloud full tracks across up to 3 hops.
+        Uses Unicode/CJK-aware scoring and strips 'VEVO'/'- Topic' so Japanese songs like
+        'back number - 花束 (full) — BackNumberVEVO' cleanly find playable SoundCloud or
+        non-official YouTube audio/lyrics mirrors.
         """
-        guild = getattr(player, "guild", None)
-        if guild is None:
+        guild = player.guild
+        if guild is None or not is_youtube_track(failed_track):
             return None, ""
-        vc_channel = getattr(player, "channel", None)
-        if vc_channel is not None and count_human_members(vc_channel) == 0:
+        if player.channel is not None and count_human_members(player.channel) == 0:
             return None, ""
 
         failed_id = str(getattr(failed_track, "identifier", "") or "").strip()
         raw_title = str(getattr(failed_track, "title", "") or "").strip()
         raw_author = str(getattr(failed_track, "author", "") or "").strip()
-        orig_len = int(getattr(failed_track, "length", 0) or 0)
-
         track_key = failed_id or raw_title or str(getattr(failed_track, "uri", "") or "")
         if not track_key or not self._mark_fallback_attempted(guild.id, track_key):
             return None, ""
 
         self._record_failed_identifier(guild.id, failed_id)
         hop_count = self._active_fallback_hops.pop((guild.id, failed_id), 0)
-        if hop_count >= MAX_FALLBACK_HOPS:
+        if hop_count >= 3:
             return None, ""
 
-        artist, song = extract_artist_and_track_from_title(raw_title, raw_author)
-        clean_title = clean_fallback_title(raw_title)
-        if not song and not clean_title:
+        clean_title, clean_query = build_fallback_query(raw_title, raw_author)
+        if not clean_query:
             return None, ""
 
-        primary_query = f"{artist} {song}".strip() if artist else (song or clean_title)
+        orig_len = int(getattr(failed_track, "length", 0) or 0)
         min_sc_length = 45_000 if orig_len >= 90_000 else 0
         exclude_ids = self._get_failed_identifiers(guild.id)
 
-        sc_queries = list(dict.fromkeys([q for q in [
-            f"scsearch:{primary_query}",
-            f"scsearch:{clean_title}" if clean_title and clean_title != primary_query else "",
-            f"scsearch:{song}" if song and song != primary_query and len(song) >= 2 else "",
-        ] if q]))
+        sc_queries: list[str] = [f"scsearch:{clean_query}", f"scsearch:{clean_query} full"]
+        # For geo-blocked YouTube videos, search non-official audio/lyrics/cover mirrors via ytsearch
+        # (NOT ytmsearch, which returns the same region-locked official label catalog!)
+        yt_mirror_queries: list[str] = [
+            f"ytsearch:{clean_query} audio",
+            f"ytsearch:{clean_query} lyrics",
+            f"ytsearch:{clean_query}",
+        ]
 
-        yt_mirror_queries = list(dict.fromkeys([q for q in [
-            f"ytsearch:{primary_query} lyrics",
-            f"ytsearch:{primary_query} audio",
-            f"ytsearch:{primary_query}",
-            f"ytmsearch:{primary_query}",
-        ] if q]))
-
-        # Strategy: (label, queries, min_length_ms, exclude_author_lower, min_score)
-        plans: list[tuple[str, list[str], int, str, float]] = []
-        failed_is_yt = is_youtube_track(failed_track)
-
-        if not failed_is_yt:
-            # Non-YouTube (e.g. SoundCloud) broke -> try YouTube
-            plans.append(("YouTube", yt_mirror_queries, 0, "", 0.30))
-        elif err_kind in {"geo_blocked", "age_or_private"}:
-            # Avoid the exact same geo-blocked channel (e.g. BackNumberVEVO) on YouTube
-            blocked_author = raw_author.lower() if err_kind == "geo_blocked" else ""
-            if hop_count == 0:
-                plans.append(("SoundCloud", sc_queries, min_sc_length, "", 0.35))
-                plans.append(("YouTube alternatif", yt_mirror_queries, 0, blocked_author, 0.30))
-            elif hop_count == 1:
-                plans.append(("YouTube alternatif", yt_mirror_queries, 0, blocked_author, 0.28))
-                plans.append(("SoundCloud", sc_queries, min_sc_length, "", 0.28))
-            else:
-                plans.append(("SoundCloud", sc_queries, min_sc_length, "", 0.25))
+        # Build strategy plan: (label, queries, min_length_ms, min_score, avoid_official)
+        plans: list[tuple[str, list[str], int, float, bool]] = []
+        if err_kind in {"geo_blocked", "age_or_private"}:
+            # Try SoundCloud first (immune to YouTube US geo-block), then non-VEVO YouTube mirrors
+            plans.append(("SoundCloud", sc_queries, min_sc_length, 0.28, False))
+            if hop_count < 2:
+                plans.append(("YouTube alternatif", yt_mirror_queries, 0, 0.30, True))
+        elif err_kind in {"cipher_error", "bot_check"}:
+            plans.append(("SoundCloud", sc_queries, min_sc_length, 0.28, False))
         else:
-            # YouTube cipher_error / bot_check / generic playback failure -> prefer SoundCloud first
-            plans.append(("SoundCloud", sc_queries, min_sc_length, "", 0.30))
-            if err_kind == "other":
-                plans.append(("YouTube alternatif", yt_mirror_queries, 0, "", 0.35))
+            plans.append(("SoundCloud", sc_queries, min_sc_length, 0.28, False))
+            if hop_count == 0:
+                plans.append(("YouTube alternatif", yt_mirror_queries, 0, 0.32, False))
 
-        for label, queries, min_len, excl_author, min_score in plans:
+        for label, queries, min_len, min_score, avoid_official in plans:
             found = await self._search_fallback_candidates(
                 queries,
                 exclude_ids=exclude_ids,
                 min_length_ms=min_len,
-                exclude_author_lower=excl_author,
             )
             if not found:
-                logger.info("Fallback %s untuk '%s': 0 kandidat (queries=%s)", label, raw_title, queries[:2])
                 continue
 
-            scored = sorted(
-                (
-                    (
-                        t,
-                        score_fallback_candidate(
-                            t,
-                            artist=artist,
-                            track=song or clean_title,
-                            orig_title=raw_title,
-                            orig_length_ms=orig_len,
-                            prefer_different_author=excl_author,
-                        ),
-                    )
-                    for t in found
-                ),
-                key=lambda pair: pair[1],
-                reverse=True,
-            )
+            scored: list[tuple[Any, float]] = []
+            for track in found:
+                s = score_fallback_candidate(
+                    cand_title=str(getattr(track, "title", "") or ""),
+                    cand_author=str(getattr(track, "author", "") or ""),
+                    cand_length_ms=int(getattr(track, "length", 0) or 0),
+                    target_title=clean_title,
+                    target_author=raw_author,
+                    target_length_ms=orig_len,
+                    blocked_author_raw=raw_author,
+                    avoid_official_label=avoid_official,
+                )
+                scored.append((track, s))
+
+            scored.sort(key=lambda pair: pair[1], reverse=True)
             best_track, best_score = scored[0]
             logger.info(
-                "Fallback %s untuk '%s': top='%s' (%s, %s) score=%.2f (min=%.2f)",
+                "Fallback kandidat terbaik (%s) untuk '%s': '%s' — %s (score=%.2f)",
                 label,
-                raw_title,
+                clean_title,
                 getattr(best_track, "title", "?"),
                 getattr(best_track, "author", "?"),
-                format_duration(int(getattr(best_track, "length", 0) or 0)),
                 best_score,
-                min_score,
             )
             if best_score < min_score:
                 continue
 
-            if vc_channel is not None and count_human_members(vc_channel) == 0:
+            if player.channel is not None and count_human_members(player.channel) == 0:
                 return None, ""
 
             chosen_id = str(getattr(best_track, "identifier", "") or "").strip()
@@ -759,10 +733,9 @@ class MusicCog(commands.Cog):
         queries: list[str] = []
         if uri:
             queries.append(uri)
-        artist, song = extract_artist_and_track_from_title(title, author)
-        search_label = f"{artist} {song}".strip() if artist else song
-        if search_label:
-            queries.extend([f"ytmsearch:{search_label}", f"ytsearch:{search_label}", f"scsearch:{search_label}"])
+        _, clean_query = build_fallback_query(title, author)
+        if clean_query:
+            queries.extend([f"ytmsearch:{clean_query}", f"ytsearch:{clean_query}", f"scsearch:{clean_query}"])
 
         for sq in queries:
             try:
@@ -852,13 +825,14 @@ class MusicCog(commands.Cog):
                 was_paused = bool(entry.get("paused", False))
                 volume = max(1, min(200, int(entry.get("volume", 100) or 100)))
 
+                # Skip seeking right at the very end of a song (<10s left) to avoid YouTube SABR EOF failures
                 start_ms = 0
                 target_track_data: dict[str, Any] | None = current_data if current_data else None
-                if length_ms > 0 and position_ms >= max(0, length_ms - NEAR_EOF_SKIP_MS):
+                if length_ms > 0 and position_ms >= max(0, length_ms - 10_000):
                     target_track_data = queue_entries.pop(0) if queue_entries else None
                     start_ms = 0
                 elif length_ms > 0:
-                    start_ms = max(0, min(position_ms, max(0, length_ms - NEAR_EOF_SKIP_MS)))
+                    start_ms = max(0, min(position_ms, max(0, length_ms - 10_000)))
                 else:
                     start_ms = 0
 
@@ -1131,15 +1105,15 @@ class MusicCog(commands.Cog):
             return
 
         guild = player.guild
-        short_reason, combined_err = extract_exception_details(payload.exception)
-        err_kind = classify_track_exception(combined_err)
+        full_err_text, display_reason = extract_exception_text(payload.exception)
+        err_kind = classify_track_exception(full_err_text)
         logger.error(
-            "TrackException (%s) di guild %s untuk '%s' [%s]: %s",
+            "TrackException (%s) di guild %s untuk '%s' (author=%s): %s",
             err_kind,
             guild.id,
             payload.track.title,
-            getattr(payload.track, "author", ""),
-            combined_err[:360],
+            getattr(payload.track, "author", "?"),
+            full_err_text[:400],
         )
         channel = self._text_channels.get(guild.id) or player.channel
 
@@ -1147,7 +1121,7 @@ class MusicCog(commands.Cog):
             await self._disconnect_and_cleanup(guild)
             return
 
-        # Automatic fallback to SoundCloud / non-VEVO YouTube mirror
+        # Automatic fallback to SoundCloud / non-official YouTube mirror
         replacement, source_label = await self._try_track_fallback(
             player,
             payload.track,
@@ -1159,10 +1133,10 @@ class MusicCog(commands.Cog):
             if channel is not None:
                 reason_phrase = {
                     "geo_blocked": "dibatasi wilayah (*region-locked* di IP server GCP US)",
-                    "cipher_error": "kendala skrip pemutar YouTube",
+                    "cipher_error": "terkena perubahan skrip pemutar YouTube",
                     "bot_check": "diminta verifikasi bot YouTube di IP server",
                     "age_or_private": "dibatasi usia/privat di YouTube",
-                }.get(err_kind, "gagal diputar dari sumber awalnya")
+                }.get(err_kind, "gagal diputar dari sumber utama")
                 try:
                     await channel.send(
                         f"Video **{payload.track.title}** {reason_phrase}, jadi aku otomatis putar lewat "
@@ -1178,7 +1152,7 @@ class MusicCog(commands.Cog):
                 "geo_blocked": (
                     "Video YouTube ini dibatasi wilayah (*region-locked*) untuk lokasi IP server GCP (US), "
                     "dan aku belum nemu versi penggantinya di SoundCloud maupun YouTube alternatif. "
-                    "Coba kirim link upload lain atau link SoundCloud ya!"
+                    "Coba kirim link upload/cover lain atau link SoundCloud ya!"
                 ),
                 "cipher_error": (
                     "YouTube baru mengubah skrip pemutar JS-nya (`youtube-plugin`), dan versi pengganti di SoundCloud "
@@ -1201,7 +1175,7 @@ class MusicCog(commands.Cog):
             try:
                 await channel.send(
                     f"Maaf ya, gagal memutar **{payload.track.title}** dari sumber audio.\n"
-                    f"Alasan: `{short_reason}`\n"
+                    f"Alasan: `{display_reason}`\n"
                     f"{hint}"
                 )
             except discord.HTTPException:
