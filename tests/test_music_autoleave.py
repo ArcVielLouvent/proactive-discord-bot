@@ -12,6 +12,9 @@ from bot.cogs.music import (
     classify_track_exception,
     clean_fallback_title,
     count_human_members,
+    extract_artist_and_track_from_title,
+    extract_exception_details,
+    score_fallback_candidate,
 )
 
 
@@ -19,7 +22,16 @@ def _make_member(member_id: int, *, is_bot: bool = False):
     return SimpleNamespace(id=member_id, bot=is_bot)
 
 
-def test_classify_track_exception_and_clean_fallback_title() -> None:
+def test_classify_track_exception_cause_and_cjk_fallback_scoring() -> None:
+    short, combined = extract_exception_details(
+        {
+            "message": "Something broke when playing the track.",
+            "cause": "dev.lavalink.youtube.cipher.ScriptExtractionException: Must find sig function",
+        }
+    )
+    assert "ScriptExtractionException" in short
+    assert classify_track_exception(combined) == "cipher_error"
+
     assert (
         classify_track_exception(
             "(yts.version: 2.0.0-rc.1) All clients failed. Client [ANDROID_VR] failed: "
@@ -27,27 +39,100 @@ def test_classify_track_exception_and_clean_fallback_title() -> None:
         )
         == "geo_blocked"
     )
-    assert classify_track_exception("ScriptExtractionException: Must find sig function") == "cipher_error"
     assert classify_track_exception("Sign in to confirm you're not a bot") == "bot_check"
     assert classify_track_exception("This video is age-restricted") == "age_or_private"
-    assert clean_fallback_title("back number - ハッピーエンド (full)") == "back number - ハッピーエンド"
-    assert clean_fallback_title("Kenshi Yonezu - Lemon [Official MV]") == "Kenshi Yonezu - Lemon"
+    assert clean_fallback_title("back number - 花束 (full)") == "back number - 花束"
+
+    # Must NOT pollute artist with 'BackNumberVEVO' when title already has 'back number - 花束'
+    artist, song = extract_artist_and_track_from_title("back number - 花束 (full)", "BackNumberVEVO")
+    assert artist == "back number"
+    assert song == "花束"
+
+    # Fan lyrics upload on YouTube or SoundCloud must score high despite different channel name
+    fan_mirror = SimpleNamespace(
+        title="back number - 花束 (歌詞付き)",
+        author="JPOP Lyrics Channel",
+        length=286_000,
+    )
+    sc_preview = SimpleNamespace(
+        title="back number - 花束",
+        author="back number",
+        length=30_000,
+    )
+    score_fan = score_fallback_candidate(
+        fan_mirror,
+        artist=artist,
+        track=song,
+        orig_title="back number - 花束 (full)",
+        orig_length_ms=288_000,
+        prefer_different_author="backnumbervevo",
+    )
+    score_prev = score_fallback_candidate(
+        sc_preview,
+        artist=artist,
+        track=song,
+        orig_title="back number - 花束 (full)",
+        orig_length_ms=288_000,
+    )
+    assert score_fan >= 0.85
+    assert score_prev < score_fan
+
+
+@pytest.mark.asyncio
+async def test_geo_blocked_vevo_track_falls_back_to_non_vevo_youtube_mirror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot = SimpleNamespace(user=_make_member(999, is_bot=True), guilds=[])
+    cog = MusicCog(bot, state_path=tmp_path / "music_state.json")  # type: ignore[arg-type]
+
+    vc_channel = SimpleNamespace(members=[_make_member(999, is_bot=True), _make_member(1, is_bot=False)])
+    guild = SimpleNamespace(id=55)
+    player = SimpleNamespace(guild=guild, channel=vc_channel, play=AsyncMock())
+
+    blocked_vevo = SimpleNamespace(
+        identifier="vevoBlocked1",
+        title="back number - 花束 (full)",
+        author="BackNumberVEVO",
+        uri="https://www.youtube.com/watch?v=vevoBlocked1",
+        source="youtube",
+        length=288_000,
+    )
+    fan_upload = SimpleNamespace(
+        identifier="fanMirror99",
+        title="back number - 花束 歌詞",
+        author="Neko Music",
+        uri="https://www.youtube.com/watch?v=fanMirror99",
+        source="youtube",
+        length=287_000,
+    )
+
+    async def _fake_search(queries, *, exclude_ids, min_length_ms=0, exclude_author_lower="", max_pool=16):
+        if any(q.startswith("scsearch:") for q in queries):
+            return []
+        assert exclude_author_lower == "backnumbervevo"
+        assert all("vevo" not in q.lower() for q in queries)
+        return [fan_upload]
+
+    monkeypatch.setattr(cog, "_search_fallback_candidates", _fake_search)
+
+    chosen, label = await cog._try_track_fallback(player, blocked_vevo, err_kind="geo_blocked")  # type: ignore[arg-type]
+    assert chosen is fan_upload
+    assert label == "YouTube alternatif"
+    player.play.assert_awaited_once_with(fan_upload, replace=True)
 
 
 def test_direct_music_shortcut_and_youtube_mix_fallback() -> None:
     yt_mix = "https://youtube.com/playlist?list=RDYIz1dR15HYQ&playnext=1&si=eQcy8OVsuvNgwcVk"
     assert detect_direct_music_shortcut(f"mainkan {yt_mix}") == ("play_url", yt_mix)
     assert detect_direct_music_shortcut(yt_mix) == ("play_url", yt_mix)
-    # Must NOT hijack non-playback URL requests
     assert detect_direct_music_shortcut(f"rangkum isi video ini {yt_mix}") is None
 
-    # Control shortcuts only active when connected to voice
     assert detect_direct_music_shortcut("berhenti", in_voice=False) is None
     assert detect_direct_music_shortcut("berhenti dong", in_voice=True) == ("control", "stop")
     assert detect_direct_music_shortcut("skip", in_voice=True) == ("control", "skip")
     assert detect_direct_music_shortcut("pause", in_voice=True) == ("control", "pause")
 
-    # Natural-language song play shortcut when user is in a voice channel
     assert detect_direct_music_shortcut("mainkan servant of evil", user_in_voice=False) is None
     assert detect_direct_music_shortcut("mainkan servant of evil", user_in_voice=True) == (
         "play_query",
@@ -57,10 +142,8 @@ def test_direct_music_shortcut_and_youtube_mix_fallback() -> None:
         "play_query_pick",
         "dokuzu, berikan opsi biar aku mau pilih",
     )
-    # Must NOT hijack roleplay/game prompts
     assert detect_direct_music_shortcut("mainkan peran sebagai guru jepang", user_in_voice=True) is None
 
-    # YouTube Mix URL expands to watch?v=...&list=RD... + single video fallback
     cands = build_direct_url_candidates(yt_mix)
     assert cands[0] == yt_mix
     assert "https://www.youtube.com/watch?v=YIz1dR15HYQ&list=RDYIz1dR15HYQ" in cands
