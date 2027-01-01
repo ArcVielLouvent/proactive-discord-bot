@@ -44,10 +44,19 @@ _MUSIC_PLAY_VERB_RE = re.compile(
     r"\b(mainkan|mainin|putar|putarkan|putarin|play|setel|stel|nyalain|nyalakan|dengerin|dengarkan|queue|antre|antrean|playlist|lagu|musik)\b",
     re.IGNORECASE,
 )
+_LEADING_PLAY_CMD_RE = re.compile(
+    r"^(?:tolong\s+|coba\s+|bisa\s+)?(?:mainkan|mainin|putar|putarkan|putarin|play|setel|stel)\s+(?:lagu\s+|musik\s+|track\s+)?(.+)$",
+    re.IGNORECASE,
+)
 _NON_PLAY_URL_INTENT_RE = re.compile(
     r"\b(rangkum|ringkas|baca|transkrip|jelaskan|analisis|simpan|catat|siapa|apa isi|tentang apa|download|unduh)\b",
     re.IGNORECASE,
 )
+_NON_MUSIC_IDIOM_RE = re.compile(
+    r"\b(peran|roleplay|karakter|otak|balik|arah|pdf|docx|pptx|excel|kode|script|skrip|channel|server)\b",
+    re.IGNORECASE,
+)
+_PLAY_CHOICE_HINT_RE = re.compile(r"\b(opsi|pilihan|pilih|beberapa|kandidat)\b", re.IGNORECASE)
 
 _MUSIC_CONTROL_SHORTCUTS: dict[str, set[str]] = {
     "stop": {
@@ -111,8 +120,13 @@ _MUSIC_CONTROL_SHORTCUTS: dict[str, set[str]] = {
 }
 
 
-def detect_direct_music_shortcut(user_text: str, *, in_voice: bool = False) -> tuple[str, str] | None:
-    """Fast deterministic music routing so direct music URLs & playback controls never wait on LLM or get roleplayed."""
+def detect_direct_music_shortcut(
+    user_text: str,
+    *,
+    in_voice: bool = False,
+    user_in_voice: bool = False,
+) -> tuple[str, str] | None:
+    """Fast deterministic music routing so direct URLs, controls, and in-VC play requests never get roleplayed."""
     raw = (user_text or "").strip()
     if not raw:
         return None
@@ -134,6 +148,25 @@ def detect_direct_music_shortcut(user_text: str, *, in_voice: bool = False) -> t
         for action, phrases in _MUSIC_CONTROL_SHORTCUTS.items():
             if cleaned in phrases:
                 return ("control", action)
+
+    # 3. Direct natural-language play command when requester is already inside a Voice Channel
+    if user_in_voice and len(raw) <= 130 and not _NON_MUSIC_IDIOM_RE.search(raw):
+        match = _LEADING_PLAY_CMD_RE.match(raw)
+        if match:
+            query_body = match.group(1).strip()
+            if query_body and not query_body.lower().startswith(("ini ", "itu ")):
+                wants_options = bool(_PLAY_CHOICE_HINT_RE.search(query_body))
+                # Strip polite/choice phrasing so search query stays clean for YouTube Music / YouTube
+                cleaned_q = re.sub(
+                    r"\b(di\s+(?:youtube|yotube|yt|spotify|soundcloud)|berikan\s+opsi|kasih\s+opsi|aku\s+mau\s+pilih|mau\s+pilih|dong|ya|yah|pls|please)\b",
+                    " ",
+                    query_body,
+                    flags=re.IGNORECASE,
+                )
+                cleaned_q = re.sub(r"[,.;]+", " ", cleaned_q)
+                cleaned_q = re.sub(r"\s+", " ", cleaned_q).strip()
+                if len(cleaned_q) >= 2:
+                    return ("play_query_choice" if wants_options else "play_query", cleaned_q)
 
     return None
 
@@ -644,7 +677,12 @@ class AgentCog(commands.Cog):
 
         # Fast deterministic music shortcut (instant, 0 LLM tokens, prevents LLM from roleplaying playback)
         if guild is not None and isinstance(author, discord.Member) and music_cog is not None and not parsed_docs:
-            shortcut = detect_direct_music_shortcut(user_text, in_voice=(guild.voice_client is not None))
+            user_in_vc = bool(author.voice and author.voice.channel)
+            shortcut = detect_direct_music_shortcut(
+                user_text,
+                in_voice=(guild.voice_client is not None),
+                user_in_voice=user_in_vc,
+            )
             if shortcut is not None:
                 kind, value = shortcut
                 logger.info("Music shortcut dipicu di #%s: %s -> %s", channel_name, kind, value[:80])
@@ -654,6 +692,16 @@ class AgentCog(commands.Cog):
                         requester=author,
                         query=user_text,
                         raw_url=value,
+                        text_channel=channel,
+                    )
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
+                    return
+                if kind in {"play_query", "play_query_choice"}:
+                    text, view = await music_cog.resolve_and_play(
+                        guild=guild,
+                        requester=author,
+                        query=value,
+                        ambiguous=(kind == "play_query_choice"),
                         text_channel=channel,
                     )
                     await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
