@@ -24,6 +24,7 @@ from bot.services.llm import (
     split_discord_message,
 )
 from bot.services.media import fetch_image, render_learning_card_png
+from bot.services.music_resolver import extract_url, is_direct_music_url
 from bot.services.rag_memory import make_discord_scope
 from bot.services.web_search import format_image_results, format_search_results
 from bot.ui.confirm_view import ConfirmActionView
@@ -38,6 +39,103 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CURRENT_CHANNEL_ALIASES = {"", "current", "this", "ini", "channel ini", "disini", "di sini"}
+
+_MUSIC_PLAY_VERB_RE = re.compile(
+    r"\b(mainkan|mainin|putar|putarkan|putarin|play|setel|stel|nyalain|nyalakan|dengerin|dengarkan|queue|antre|antrean|playlist|lagu|musik)\b",
+    re.IGNORECASE,
+)
+_NON_PLAY_URL_INTENT_RE = re.compile(
+    r"\b(rangkum|ringkas|baca|transkrip|jelaskan|analisis|simpan|catat|siapa|apa isi|tentang apa|download|unduh)\b",
+    re.IGNORECASE,
+)
+
+_MUSIC_CONTROL_SHORTCUTS: dict[str, set[str]] = {
+    "stop": {
+        "stop",
+        "berhenti",
+        "hentikan",
+        "stop musik",
+        "stop lagu",
+        "berhenti main",
+        "hentikan musik",
+        "hentikan lagu",
+        "matikan musik",
+        "matikan lagu",
+        "keluar vc",
+        "keluar voice",
+        "leave",
+    },
+    "skip": {
+        "skip",
+        "skip lagu",
+        "skip musik",
+        "lewat",
+        "lewati",
+        "lewati lagu",
+        "next",
+        "next lagu",
+        "ganti lagu",
+    },
+    "pause": {
+        "pause",
+        "pause lagu",
+        "pause musik",
+        "jeda",
+        "jeda lagu",
+        "jeda musik",
+    },
+    "resume": {
+        "resume",
+        "unpause",
+        "resume lagu",
+        "resume musik",
+        "lanjut lagu",
+        "lanjutkan lagu",
+        "lanjut musik",
+        "lanjutkan musik",
+    },
+    "queue": {
+        "queue",
+        "antrean",
+        "antrian",
+        "daftar lagu",
+        "list lagu",
+    },
+    "now_playing": {
+        "now playing",
+        "np",
+        "lagu apa ini",
+        "sedang putar apa",
+        "lagi putar apa",
+    },
+}
+
+
+def detect_direct_music_shortcut(user_text: str, *, in_voice: bool = False) -> tuple[str, str] | None:
+    """Fast deterministic music routing so direct music URLs & playback controls never wait on LLM or get roleplayed."""
+    raw = (user_text or "").strip()
+    if not raw:
+        return None
+
+    # 1. Direct music URL (YouTube / Spotify / SoundCloud / Apple Music)
+    if is_direct_music_url(raw):
+        url = extract_url(raw)
+        if url:
+            without_url = raw.replace(url, " ").strip()
+            if not _NON_PLAY_URL_INTENT_RE.search(without_url):
+                if _MUSIC_PLAY_VERB_RE.search(without_url) or len(without_url) <= 24:
+                    return ("play_url", url)
+
+    # 2. Short unambiguous playback controls when Yume is currently connected to a voice channel
+    if in_voice and len(raw) <= 45:
+        cleaned = re.sub(r"[^\w\s]", " ", raw.lower())
+        cleaned = re.sub(r"\b(dong|ya|yah|pls|please|tolong|coba|deh|nih|nya)\b", " ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        for action, phrases in _MUSIC_CONTROL_SHORTCUTS.items():
+            if cleaned in phrases:
+                return ("control", action)
+
+    return None
 
 
 def _strip_bot_mention(content: str, bot_id: int | None, bot_name: str = "Yume") -> str:
@@ -540,6 +638,31 @@ class AgentCog(commands.Cog):
         channel_name = getattr(channel, "name", "dm")
         scope_id = make_discord_scope(guild.id if guild else None, channel_id)
 
+        music_cog: MusicCog | None = self.bot.get_cog("MusicCog")  # type: ignore[assignment]
+        mod_cog: ModerationCog | None = self.bot.get_cog("ModerationCog")  # type: ignore[assignment]
+        proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
+
+        # Fast deterministic music shortcut (instant, 0 LLM tokens, prevents LLM from roleplaying playback)
+        if guild is not None and isinstance(author, discord.Member) and music_cog is not None and not parsed_docs:
+            shortcut = detect_direct_music_shortcut(user_text, in_voice=(guild.voice_client is not None))
+            if shortcut is not None:
+                kind, value = shortcut
+                logger.info("Music shortcut dipicu di #%s: %s -> %s", channel_name, kind, value[:80])
+                if kind == "play_url":
+                    text, view = await music_cog.resolve_and_play(
+                        guild=guild,
+                        requester=author,
+                        query=user_text,
+                        raw_url=value,
+                        text_channel=channel,
+                    )
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=text, view=view)
+                    return
+                if kind == "control":
+                    text = await music_cog.control_playback(guild, value)
+                    await self._send_reply(channel=channel, reply_to=reply_to, content=text)
+                    return
+
         recent_rows = await asyncio.to_thread(
             self.bot.rag_memory.get_recent_messages,
             scope_id,
@@ -598,10 +721,6 @@ class AgentCog(commands.Cog):
             turn_parts.append(f"[Catatan lampiran gagal dibaca: {derr}]")
 
         messages.append(build_multimodal_user_message("\n\n".join(turn_parts), image_uris))
-
-        music_cog: MusicCog | None = self.bot.get_cog("MusicCog")  # type: ignore[assignment]
-        mod_cog: ModerationCog | None = self.bot.get_cog("ModerationCog")  # type: ignore[assignment]
-        proactive_cog: ProactiveCog | None = self.bot.get_cog("ProactiveCog")  # type: ignore[assignment]
 
         pending_files: list[discord.File] = []
         pending_embeds: list[discord.Embed] = []
@@ -1224,7 +1343,6 @@ class AgentCog(commands.Cog):
         is_dm = message.guild is None
         scope_id = make_discord_scope(message.guild.id if message.guild else None, message.channel.id)
 
-        # Even if not directly triggering Yume, archive/index guild attachments quietly into this channel's bucket
         if not is_dm and not self.is_direct_trigger(message):
             if message.attachments:
                 asyncio.create_task(self._ingest_discord_attachments(message=message, scope_id=scope_id))

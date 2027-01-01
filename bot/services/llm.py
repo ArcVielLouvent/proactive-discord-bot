@@ -93,7 +93,13 @@ SYSTEM_PROMPT = (
     "   - Saat mengajar bahasa/aksara (Kanji/Hiragana/Katakana), panggil `render_learning_card` + beri kurikulum bertahap dan 2–3 soal latihan.\n"
     "6. GAMBAR WEB: Saat user meminta gambar/ilustrasi karakter, panggil `display_web_images` (sertakan `wiki_domain` untuk game/anime seperti `fategrandorder.fandom.com`).\n"
     "7. DOKUMEN DESAIN VISUAL: Untuk `.pdf`, utamakan `html_content` lengkap + gambar dari `search_images` + `charts`.\n"
-    "8. MANAJEMEN CHANNEL & MUSIK (khusus Discord): gunakan `edit_channel` untuk mengedit/pindah channel dan `create_channel` hanya untuk channel baru."
+    "8. MUSIK & MANAJEMEN SERVER (khusus Discord — DILARANG ROLEPLAY):\n"
+    "   - Untuk memutar, menambah antrean, atau mengontrol musik (pause/resume/skip/stop/queue), WAJIB panggil tool "
+    "`play_music` atau `control_music`! DILARANG KERAS menjawab 'Siap, aku putar lagunya!' tanpa benar-benar memanggil tool.\n"
+    "   - Jika user memberi URL lagu/playlist langsung, isi `raw_url` pada `play_music`. Jika berupa judul/artis, ekstrak "
+    "`artist` dan `track` resmi (set `ambiguous=true` jika permintaan sangat samar atau user meminta beberapa opsi pilihan).\n"
+    "   - Untuk kelola server, gunakan `edit_channel` untuk mengedit/pindah channel dan `create_channel` hanya untuk membuat "
+    "channel baru; jangan pernah berpura-pura aksi sudah selesai sebelum tool berjalan."
 )
 
 _WHATSAPP_PLATFORM_NOTE = (
@@ -1163,7 +1169,6 @@ class LLMAgentClient:
         self.request_timeout_seconds = self.timeout_seconds
         self.max_retries_per_model = max(1, max_retries_per_model)
         self.retry_base_delay = max(0.0, retry_base_delay)
-        # max_retries=0 disables hidden SDK retries so 503/429/timeout fails over immediately
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,

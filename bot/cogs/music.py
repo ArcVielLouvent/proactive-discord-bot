@@ -4,9 +4,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlparse
 
 import discord
 from discord import app_commands
@@ -34,6 +36,31 @@ ALONE_DISCONNECT_SECONDS = 15.0
 IDLE_DISCONNECT_SECONDS = 180.0
 CHECKPOINT_INTERVAL_SECONDS = 5.0
 MAX_RESUME_AGE_SECONDS = 600.0  # Auto-resume only if bot was down < 10 minutes
+_YT_MIX_ID_RE = re.compile(r"^RD(?:AMVM|CLAK5uy_|MM|EM)?([A-Za-z0-9_-]{11})$")
+
+
+def build_direct_url_candidates(url: str) -> list[str]:
+    """Return URL search candidates, adding watch?v= fallbacks for YouTube Mix URLs (playlist?list=RD...)."""
+    clean = (url or "").strip()
+    if not clean:
+        return []
+    candidates = [clean]
+    parsed = urlparse(clean)
+    host = (parsed.hostname or "").lower()
+    if "youtube.com" in host and "/playlist" in parsed.path:
+        list_vals = parse_qs(parsed.query).get("list") or []
+        if list_vals:
+            list_id = list_vals[0].strip()
+            match = _YT_MIX_ID_RE.match(list_id)
+            if match:
+                vid = match.group(1)
+                watch_mix = f"https://www.youtube.com/watch?v={vid}&list={list_id}"
+                watch_single = f"https://www.youtube.com/watch?v={vid}"
+                if watch_mix not in candidates:
+                    candidates.append(watch_mix)
+                if watch_single not in candidates:
+                    candidates.append(watch_single)
+    return candidates
 
 
 def count_human_members(channel: discord.VoiceChannel | discord.StageChannel | None) -> int:
@@ -258,7 +285,6 @@ class MusicCog(commands.Cog):
             if callable(wait_fn):
                 await wait_fn()
 
-            # Wait briefly for Lavalink node if on_ready fired slightly before Lavalink connected
             for _ in range(20):
                 if self.is_lavalink_connected():
                     break
@@ -273,7 +299,6 @@ class MusicCog(commands.Cog):
                 return
 
             now = time.time()
-            # Clear stale file upfront so a crash won't loop endlessly; checkpoint loop will re-save active players
             self._write_state_file({})
 
             for raw_gid, entry in saved_all.items():
@@ -289,7 +314,6 @@ class MusicCog(commands.Cog):
                 if guild is None:
                     continue
 
-                # Skip if user already started playing something manually after boot
                 existing_vc = getattr(guild, "voice_client", None)
                 if existing_vc is not None and getattr(existing_vc, "playing", False):
                     continue
@@ -315,7 +339,6 @@ class MusicCog(commands.Cog):
                 was_paused = bool(entry.get("paused", False))
                 volume = max(1, min(200, int(entry.get("volume", 100) or 100)))
 
-                # If interrupted track was practically finished (<3s left), advance straight to next queued song
                 start_ms = 0
                 target_track_data: dict[str, Any] | None = current_data if current_data else None
                 if length_ms > 0 and position_ms >= max(0, length_ms - 3000):
@@ -722,12 +745,20 @@ class MusicCog(commands.Cog):
         direct_url = (raw_url or "").strip() or (extract_url(query) if is_direct_music_url(query) else None)
 
         if direct_url:
-            try:
-                tracks = await wavelink.Playable.search(direct_url, source=None)
-            except Exception as exc:
-                return f"Maaf, aku gagal memuat link audio dari Lavalink: `{exc}`", None
+            tracks: Any = None
+            last_exc: Exception | None = None
+            for url_candidate in build_direct_url_candidates(direct_url):
+                try:
+                    tracks = await wavelink.Playable.search(url_candidate, source=None)
+                    if tracks:
+                        break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.debug("Gagal memuat direct URL '%s': %s", url_candidate, exc)
 
             if not tracks:
+                if last_exc is not None:
+                    return f"Maaf, aku gagal memuat link audio dari Lavalink: `{last_exc}`", None
                 return f"Aku tidak menemukan audio dari link `{direct_url}` nih.", None
 
             if isinstance(tracks, wavelink.Playlist):

@@ -5,11 +5,32 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 
-from bot.cogs.music import MusicCog, count_human_members
+from bot.cogs.agent import detect_direct_music_shortcut
+from bot.cogs.music import MusicCog, build_direct_url_candidates, count_human_members
 
 
 def _make_member(member_id: int, *, is_bot: bool = False):
     return SimpleNamespace(id=member_id, bot=is_bot)
+
+
+def test_direct_music_shortcut_and_youtube_mix_fallback() -> None:
+    yt_mix = "https://youtube.com/playlist?list=RDYIz1dR15HYQ&playnext=1&si=eQcy8OVsuvNgwcVk"
+    assert detect_direct_music_shortcut(f"mainkan {yt_mix}") == ("play_url", yt_mix)
+    assert detect_direct_music_shortcut(yt_mix) == ("play_url", yt_mix)
+    # Must NOT hijack non-playback URL requests
+    assert detect_direct_music_shortcut(f"rangkum isi video ini {yt_mix}") is None
+
+    # Control shortcuts only active when connected to voice
+    assert detect_direct_music_shortcut("berhenti", in_voice=False) is None
+    assert detect_direct_music_shortcut("berhenti dong", in_voice=True) == ("control", "stop")
+    assert detect_direct_music_shortcut("skip", in_voice=True) == ("control", "skip")
+    assert detect_direct_music_shortcut("pause", in_voice=True) == ("control", "pause")
+
+    # YouTube Mix URL expands to watch?v=...&list=RD... + single video fallback
+    cands = build_direct_url_candidates(yt_mix)
+    assert cands[0] == yt_mix
+    assert "https://www.youtube.com/watch?v=YIz1dR15HYQ&list=RDYIz1dR15HYQ" in cands
+    assert "https://www.youtube.com/watch?v=YIz1dR15HYQ" in cands
 
 
 def test_count_human_members_excludes_bots() -> None:
@@ -47,7 +68,6 @@ async def test_auto_leave_when_last_human_leaves_and_cancels_on_rejoin(tmp_path:
     await asyncio.sleep(0.12)
     vc.disconnect.assert_awaited_once_with(force=True)
 
-    # Now test cancel when human rejoins before timeout
     vc2 = SimpleNamespace(
         channel=channel,
         disconnect=AsyncMock(),
@@ -121,11 +141,9 @@ async def test_playback_state_saved_on_shutdown_and_resumed_at_exact_position(
     cog1 = MusicCog(bot1, state_path=state_file)  # type: ignore[arg-type]
     cog1._text_channels[77] = text_channel
 
-    # 1. Save snapshot on graceful shutdown
     cog1.prepare_shutdown_snapshot()
     assert state_file.is_file()
 
-    # 2. Simulate new bot instance starting up after container update
     resumed_player = SimpleNamespace(
         connected=True,
         play=AsyncMock(),
